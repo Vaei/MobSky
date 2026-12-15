@@ -168,6 +168,7 @@ void UMobSkyComponent::RefreshSky()
 
 	LastState = FLinearColor(-1.f, -1.f, -1.f, -1.f);
 	ApplyParameters(Instance);
+	ApplyDrive(Instance);
 
 	if (SpaceInstance)
 	{
@@ -245,6 +246,7 @@ void UMobSkyComponent::BakeSpace()
 		SetMaterial(0, Instance);
 		LastState = FLinearColor(-1.f, -1.f, -1.f, -1.f);
 		ApplyParameters(Instance);
+		ApplyDrive(Instance);
 	}
 }
 
@@ -254,6 +256,83 @@ float UMobSkyComponent::GetAirAmount(float WorldZ) const
 	const float Height = FMath::Clamp((WorldZ - GroundZ) / Span, 0.f, 1.f);
 	const float Floor = FMath::Exp(-AirFalloff);
 	return FMath::Clamp((FMath::Exp(-AirFalloff * Height) - Floor) / (1.f - Floor), 0.f, 1.f);
+}
+
+void UMobSkyComponent::PackHaze(float ViewZ, FLinearColor (&Out)[MobSkyParams::HazeVectorCount]) const
+{
+	// The scattering is authored per kilometre, and the world is in centimetres.
+	constexpr float PerCentimetre = 1.e-5f;
+	const float Air = bHaze ? AirDensity * AirScatteringScale * PerCentimetre : 0.f;
+	const float Density = bDriven ? Drive.HazeDensity : HazeDensity;
+	const float Haze = bHaze ? Density * HazeExtinctionScale * PerCentimetre : 0.f;
+	const FLinearColor& Albedo = bDriven ? Drive.HazeAlbedo : HazeAlbedo;
+
+	// Driven, the colours are final and z carries the glow's focus, which is never 0, as the sign of it.
+	const FLinearColor& Top = bDriven ? Drive.Zenith : Zenith;
+	const FLinearColor& Low = bDriven ? Drive.Horizon : Horizon;
+	const FLinearColor& Glow = bDriven ? Drive.Glow : Sunset;
+	const FLinearColor& Dark = bDriven ? Drive.Zenith : Night;
+
+	Out[0] = FLinearColor(AirScattering.R * Air, AirScattering.G * Air, AirScattering.B * Air, AirHeight);
+	Out[1] = FLinearColor(Albedo.R, Albedo.G, Albedo.B, Haze);
+	Out[2] = FLinearColor(HazeHeight, HazeAnisotropy, HazeSunScatter, DomeRadius * 0.9f);
+	Out[3] = FLinearColor(GroundZ, PlanetRadius, bDriven ? FMath::Max(Drive.GlowFocus, 0.1f) : 0.f, bDriven ? Drive.GlowIntensity : 0.f);
+	Out[4] = FLinearColor(Top.R, Top.G, Top.B, HorizonExponent);
+	Out[5] = FLinearColor(Low.R, Low.G, Low.B, HaloExponent);
+	Out[6] = FLinearColor(Glow.R, Glow.G, Glow.B, HaloIntensity);
+	Out[7] = FLinearColor(Dark.R, Dark.G, Dark.B, GetAirAmount(ViewZ));
+}
+
+void UMobSkyComponent::SetDrive(const FMobSkyDrive& InDrive)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(MobSkyComponent::SetDrive);
+
+	Drive = InDrive;
+	bDriven = true;
+	ApplyDrive(Instance);
+}
+
+void UMobSkyComponent::ClearDrive()
+{
+	if (!bDriven)
+	{
+		return;
+	}
+	bDriven = false;
+	RefreshSky();
+	RecaptureEnvironment();
+}
+
+void UMobSkyComponent::ApplyDrive(UMaterialInstanceDynamic* Target) const
+{
+	if (!Target)
+	{
+		return;
+	}
+
+	using namespace MobSkyParams;
+
+	if (!bDriven)
+	{
+		Target->SetVectorParameterValue(DaySun, FLinearColor(0.f, 0.f, 1.f, 0.f));
+		return;
+	}
+
+	const FVector& Sun = Drive.SunDirection;
+	const FVector& Moon = Drive.MoonDirection;
+	Target->SetVectorParameterValue(SkyZenith, Drive.Zenith);
+	Target->SetVectorParameterValue(SkyHorizon, Drive.Horizon);
+	Target->SetVectorParameterValue(SkySunset, Drive.Glow);
+	Target->SetVectorParameterValue(SkyNight, Drive.Zenith * 0.3f);
+	Target->SetVectorParameterValue(SkyGround, Drive.Ground);
+	Target->SetVectorParameterValue(DaySun, FLinearColor(Sun.X, Sun.Y, Sun.Z, 1.f));
+	Target->SetVectorParameterValue(DaySunColor, FLinearColor(Drive.SunColor.R, Drive.SunColor.G, Drive.SunColor.B, Drive.SunSwell));
+	Target->SetVectorParameterValue(DayGlow, FLinearColor(Drive.GlowIntensity, Drive.GlowHeight, Drive.GlowFocus, Drive.Rays));
+	Target->SetVectorParameterValue(DayAfterglow, FLinearColor(Drive.Afterglow.R, Drive.Afterglow.G, Drive.Afterglow.B, Drive.AfterglowIntensity));
+	Target->SetVectorParameterValue(DayShadow, FLinearColor(Drive.Shadow.R, Drive.Shadow.G, Drive.Shadow.B, Drive.ShadowAmount));
+	Target->SetVectorParameterValue(DayMoon, FLinearColor(Moon.X, Moon.Y, Moon.Z, FMath::Cos(FMath::DegreesToRadians(Drive.MoonRadius))));
+	Target->SetVectorParameterValue(DayMoonColor, FLinearColor(Drive.MoonColor.R, Drive.MoonColor.G, Drive.MoonColor.B, Drive.MoonHalo));
+	Target->SetVectorParameterValue(DayNight, FLinearColor(Drive.SpaceVisibility, 0.f, 0.f, 0.f));
 }
 
 void UMobSkyComponent::ApplyParameters(UMaterialInstanceDynamic* Target) const
@@ -273,6 +352,8 @@ void UMobSkyComponent::ApplyParameters(UMaterialInstanceDynamic* Target) const
 	Target->SetVectorParameterValue(SunA, FLinearColor(
 		FMath::Cos(FMath::DegreesToRadians(SunRadius)), SunIntensity, HaloExponent, HaloIntensity));
 	Target->SetVectorParameterValue(AtmosA, FLinearColor(HorizonExponent, LimbWidth, LimbIntensity, 0.f));
+	Target->SetVectorParameterValue(MobSkyParams::SunStyle, FLinearColor(SunSoftness, SunShimmer, SunBands, SunMilk));
+	Target->SetVectorParameterValue(MobSkyParams::MoonStyle, FLinearColor(MoonSoftness, MoonShimmer, 0.f, MoonMilk));
 
 	Target->SetVectorParameterValue(StarsA, FLinearColor(FaintStarCells, FaintStarChance, BrightStarCells, BrightStarChance));
 	Target->SetVectorParameterValue(StarsB, FLinearColor(StarBrightness, StarMagnitude, Twinkle, 0.f));
@@ -301,7 +382,9 @@ void UMobSkyComponent::ApplyParameters(UMaterialInstanceDynamic* Target) const
 		Target->SetVectorParameterValue(MobSkyParams::Nebula(Index, TEXT("Placement")), FLinearColor(Dir.X, Dir.Y, Dir.Z,
 			Nebula ? FMath::DegreesToRadians(Nebula->Radius) : 0.1f));
 		Target->SetVectorParameterValue(MobSkyParams::Nebula(Index, TEXT("ColorA")), Nebula ? Nebula->ColorA : FLinearColor::Black);
-		Target->SetVectorParameterValue(MobSkyParams::Nebula(Index, TEXT("ColorB")), Nebula ? Nebula->ColorB : FLinearColor::Black);
+		// Alpha carries the distance, which the dome marches the nebula from.
+		Target->SetVectorParameterValue(MobSkyParams::Nebula(Index, TEXT("ColorB")), Nebula
+			? FLinearColor(Nebula->ColorB.R, Nebula->ColorB.G, Nebula->ColorB.B, Nebula->Distance) : FLinearColor::Black);
 		Target->SetVectorParameterValue(MobSkyParams::Nebula(Index, TEXT("Params")), Nebula
 			? FLinearColor(Nebula->Brightness, Nebula->Dust, Nebula->NoiseScale, Nebula->Seed)
 			: FLinearColor(0.f, 0.f, 1.f, 0.f));
@@ -451,13 +534,20 @@ void UMobSkyComponent::TickEnvironment(float DeltaTime, const FVector& ViewLocat
 
 	const float Air = GetAirAmount(ViewLocation.Z);
 	EnvironmentClock -= DeltaTime;
+	SinceCapture += DeltaTime;
 	const bool bRetake = EnvironmentRetakes > 0 && EnvironmentClock <= 0.f;
+	// A driven sky changes colour as the sun moves, under a key light that may be the moon. Rate limited,
+	// because a day cycle running fast would otherwise capture every frame.
+	const bool bSunMoved = bDriven && SinceCapture >= 0.25f
+		&& FVector::DotProduct(Drive.SunDirection, CapturedSun) < 0.9998f;
 	const bool bChanged = bFinishedCompiling || CapturedAir < 0.f || FMath::Abs(Air - CapturedAir) >= RecaptureAirStep
-		|| FVector::DotProduct(KeyDirection, CapturedKey) < 0.9995f;
+		|| FVector::DotProduct(KeyDirection, CapturedKey) < 0.9995f || bSunMoved;
 	if (!bRetake && !bChanged)
 	{
 		return;
 	}
+	SinceCapture = 0.f;
+	CapturedSun = bDriven ? Drive.SunDirection : FVector::ZeroVector;
 	if (bRetake)
 	{
 		--EnvironmentRetakes;
@@ -475,7 +565,7 @@ void UMobSkyComponent::CaptureEnvironment(const FVector& ViewLocation)
 	if (SkyLight)
 	{
 		SkyLight->SetWorldLocation(ViewLocation);
-		SkyLight->SetIntensity(SkyLightIntensity);
+		SkyLight->SetIntensity(SkyLightIntensity * (bDriven ? Drive.SkyLightIntensity : 1.f));
 		SkyLight->RecaptureSky();
 	}
 

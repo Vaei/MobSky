@@ -26,6 +26,7 @@ public class MobSky : ModuleRules
 				"RHI",
 				"Renderer",
 				"MobLights",
+				"Niagara",
 			}
 			);
 	}

@@ -48,10 +48,25 @@ namespace MobSkyParams
 	const FName GalaxyBulgeColor(TEXT("GalaxyBulgeColor"));
 	const FName DistantA(TEXT("DistantA"));
 	const FName SpaceCube(TEXT("SpaceCube"));
+	const FName DaySun(TEXT("DaySun"));
+	const FName DaySunColor(TEXT("DaySunColor"));
+	const FName DayGlow(TEXT("DayGlow"));
+	const FName DayAfterglow(TEXT("DayAfterglow"));
+	const FName DayShadow(TEXT("DayShadow"));
+	const FName DayMoon(TEXT("DayMoon"));
+	const FName DayMoonColor(TEXT("DayMoonColor"));
+	const FName DayNight(TEXT("DayNight"));
+	const FName SunStyle(TEXT("SunStyle"));
+	const FName MoonStyle(TEXT("MoonStyle"));
 	const FName PanoramaSky(TEXT("PanoramaSky"));
 	const FName PanoramaCubemap(TEXT("PanoramaCubemap"));
 	const FName PanoramaIntensity(TEXT("PanoramaIntensity"));
 	const FName PanoramaBlend(TEXT("PanoramaBlend"));
+
+	const FName HazeVectors[HazeVectorCount] = {
+		FName(TEXT("HazeRayleigh")), FName(TEXT("HazeMie")), FName(TEXT("HazeShape")), FName(TEXT("HazeGround")),
+		FName(TEXT("HazeSkyA")), FName(TEXT("HazeSkyB")), FName(TEXT("HazeSkyC")), FName(TEXT("HazeSkyD")),
+	};
 
 	FName Nebula(int32 Index, const TCHAR* Field)
 	{

@@ -11,6 +11,7 @@
 #include "/MobSky/Public/MobCloud.ush"
 
 #define MOB_CLOUD_MAX_LAYERS 4
+#define MOB_HAZE_VECTORS 8
 
 // Depths are stored in tens of metres. Half floats run out at 65504, which in centimetres is 650 m.
 #define MOB_CLOUD_DEPTH_SCALE 0.001f
@@ -39,9 +40,15 @@ float Time;
 float4 KeyDir;
 float4 KeyColor;
 float4 Ambient;
-float4 Haze;
+// MPC_MobSky's haze vectors, in the order UMobSkyComponent::PackHaze writes them.
+float4 HazeParams[MOB_HAZE_VECTORS];
+// The most a pixel's history may count for against a new march of it.
 float HistoryWeight;
 int bHistoryValid;
+// How far the nearest layer's cloud drifted since last frame, in world units.
+float4 WindDelta;
+// The angle one output pixel covers, in radians.
+float OutputPixelAngle;
 
 // Which pixel of each block is marched this frame in xy, and the block's width in z: 2 marches a
 // quarter of the pixels a frame and rebuilds the rest from history, 1 marches all of them.
@@ -64,13 +71,73 @@ Texture2D CurrentColor;
 Texture2D CurrentDepth;
 Texture2D HistoryColor;
 Texture2D HistoryDepth;
+Texture2D HistoryCount;
 SamplerState LinearSampler;
+
+// A pixel's history averages at most this many marches.
+#define MOB_CLOUD_MAX_COUNT 128.0f
 
 float3 MobCloudPassDirection(float2 UV)
 {
 	const float4 Clip = float4(UV * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 1.0f, 1.0f);
 	const float4 Relative = mul(Clip, ClipToRelative);
 	return normalize(Relative.xyz / Relative.w);
+}
+
+/**
+ * The furthest depths among the four texels a bilinear tap at TexelPos would blend. Depth is never
+ * filtered: a blend with clear sky's zero pulls a cloud's edge towards the camera and over the
+ * foreground. Zero only survives where all four are clear sky.
+ */
+float4 MobCloudPassDepthMax(Texture2D Tex, float2 TexelPos, int2 LastTexel)
+{
+	const int2 Base = int2(floor(TexelPos - 0.5f));
+	float4 Result = 0.0f;
+	UNROLL
+	for (int Tap = 0; Tap < 4; ++Tap)
+	{
+		const int2 Texel = clamp(Base + int2(Tap & 1, Tap >> 1), int2(0, 0), LastTexel);
+		Result = max(Result, Tex.Load(int3(Texel, 0)));
+	}
+	return Result;
+}
+
+/**
+ * The history at UV through a Catmull-Rom filter, in five bilinear taps. A bilinear tap blurs a little every
+ * frame the view turns, and the blur builds up; this keeps the cloud's detail through a pan.
+ */
+float4 MobCloudPassHistory(Texture2D Tex, SamplerState Sampler, float2 UV, float2 Size)
+{
+	const float2 Position = UV * Size;
+	const float2 Centre = floor(Position - 0.5f) + 0.5f;
+	const float2 F = Position - Centre;
+
+	const float2 W0 = F * (-0.5f + F * (1.0f - 0.5f * F));
+	const float2 W1 = 1.0f + F * F * (-2.5f + 1.5f * F);
+	const float2 W2 = F * (0.5f + F * (2.0f - 1.5f * F));
+	const float2 W3 = F * F * (-0.5f + 0.5f * F);
+	const float2 W12 = W1 + W2;
+	const float2 Offset12 = W2 / W12;
+
+	const float2 UV0 = (Centre - 1.0f) / Size;
+	const float2 UV3 = (Centre + 2.0f) / Size;
+	const float2 UV12 = (Centre + Offset12) / Size;
+
+	float4 Result = 0.0f;
+	Result += Tex.SampleLevel(Sampler, float2(UV12.x, UV0.y), 0.0f) * (W12.x * W0.y);
+	Result += Tex.SampleLevel(Sampler, float2(UV0.x, UV12.y), 0.0f) * (W0.x * W12.y);
+	Result += Tex.SampleLevel(Sampler, UV12, 0.0f) * (W12.x * W12.y);
+	Result += Tex.SampleLevel(Sampler, float2(UV3.x, UV12.y), 0.0f) * (W3.x * W12.y);
+	Result += Tex.SampleLevel(Sampler, float2(UV12.x, UV3.y), 0.0f) * (W12.x * W3.y);
+	const float Total = W12.x * W0.y + W0.x * W12.y + W12.x * W12.y + W3.x * W12.y + W12.x * W3.y;
+	// The filter's negative lobes can ring below zero at a hard edge against clear sky.
+	return max(Result / max(Total, 1e-4f), 0.0f);
+}
+
+/** Zero in place of NaN and infinity, which compare false against everything and so pass any test meant to catch them. */
+float4 MobCloudPassFinite(float4 Value)
+{
+	return select(abs(Value) < 65504.0f, Value, 0.0f);
 }
 
 FMobCloud MobCloudPassLayer(int Index)
@@ -96,15 +163,16 @@ FMobCloud MobCloudPassLayer(int Index)
 	Cloud.AmbientBottom = LayerE[Index].w;
 	Cloud.ShadowDistance = LayerF[Index].x;
 	Cloud.EdgeFade = LayerF[Index].y;
-	Cloud.HazeDistance = LayerF[Index].z;
 	Cloud.Powder = LayerF[Index].w;
-	Cloud.Time = Time;
+	Cloud.Gloom = LayerF[Index].z;
+	// The layer's own wind clock, so a change of wind speed carries the clouds on from where they are.
+	Cloud.Time = LayerFlags[Index].z;
 	Cloud.CamWorld = CamWorld.xyz;
 	Cloud.KeyDir = normalize(KeyDir.xyz + float3(0.0f, 0.0f, 1e-5f));
 	Cloud.KeyColor = KeyColor.rgb;
 	Cloud.Ambient = Ambient.rgb;
-	Cloud.HazeColor = Haze.rgb;
-	Cloud.Air = Haze.a;
+	Cloud.Haze = MobHazeUnpack(HazeParams[0], HazeParams[1], HazeParams[2], HazeParams[3],
+		HazeParams[4], HazeParams[5], HazeParams[6], HazeParams[7], Cloud.KeyDir, KeyColor.rgb, CamWorld.z);
 	Cloud.PixelAngle = PixelAngle;
 	Cloud.MacroScale = LayerG[Index].x;
 	Cloud.MacroAmount = LayerG[Index].y;
@@ -152,11 +220,13 @@ void MarchPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0, 
 		}
 	}
 
-	OutColor = float4(Inscatter, 1.0f - Transmittance);
-	OutDepth = float4(Front, Back, 0.0f, 0.0f) * MOB_CLOUD_DEPTH_SCALE;
+	// A NaN from one degenerate step would otherwise sit in the history for good, since blending keeps it at any weight
+	OutColor = MobCloudPassFinite(float4(Inscatter, 1.0f - Transmittance));
+	OutDepth = MobCloudPassFinite(float4(Front, Back, 0.0f, 0.0f) * MOB_CLOUD_DEPTH_SCALE);
 }
 
-void TemporalPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0, out float4 OutDepth : SV_Target1)
+void TemporalPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0, out float4 OutDepth : SV_Target1,
+	out float OutCount : SV_Target2)
 {
 	const int2 Pixel = int2(SvPosition.xy);
 	const int Stride = (int)(Checker.z + 0.5f);
@@ -167,11 +237,11 @@ void TemporalPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target
 	const float4 Colour = CurrentColor.Load(int3(min(Block, LastBlock), 0));
 	const float4 Depth = CurrentDepth.Load(int3(min(Block, LastBlock), 0));
 
-	// The history may only stray as far as this frame's samples round the pixel do, which is what
-	// stops a cloud that has moved away from leaving a trail, and a pixel not marched this frame from
-	// holding on to one that is gone.
-	float4 Low = Colour;
-	float4 High = Colour;
+	// The spread of this frame's samples round the pixel, as a mean and deviation. Clipping the history
+	// to a few deviations rather than to the min and max is what keeps one noisy sample from dragging
+	// the whole neighbourhood's history with it each frame.
+	float4 Sum = 0.0f;
+	float4 SumSq = 0.0f;
 	UNROLL
 	for (int Y = -1; Y <= 1; ++Y)
 	{
@@ -179,18 +249,23 @@ void TemporalPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target
 		for (int X = -1; X <= 1; ++X)
 		{
 			const float4 Near = CurrentColor.Load(int3(clamp(Block + int2(X, Y), int2(0, 0), LastBlock), 0));
-			Low = min(Low, Near);
-			High = max(High, Near);
+			Sum += Near;
+			SumSq += Near * Near;
 		}
 	}
+	const float4 Mean = Sum / 9.0f;
+	const float4 Deviation = sqrt(max(SumSq / 9.0f - Mean * Mean, 0.0f));
+	const float4 Low = min(Mean - 2.5f * Deviation, Colour);
+	const float4 High = max(Mean + 2.5f * Deviation, Colour);
 
-	// Where the cloud was last frame, found by putting this pixel's cloud back into the world.
+	// Where the cloud was last frame: this pixel's cloud put back into the world, moved back against the
+	// camera and against the wind.
 	const float2 UV = SvPosition.xy / OutputSize;
 	const float3 Dir = MobCloudPassDirection(UV);
 	// Clear sky goes back as a direction, which is a point at infinity; a stand-in distance large enough
 	// to pass for one breaks the projection.
 	const float Distance = 0.5f * (Depth.x + Depth.y) / MOB_CLOUD_DEPTH_SCALE;
-	const float4 Previous = Colour.a > 0.01f ? float4(Dir * Distance + CamDelta.xyz, 1.0f) : float4(Dir, 0.0f);
+	const float4 Previous = Colour.a > 0.01f ? float4(Dir * Distance + CamDelta.xyz - WindDelta.xyz, 1.0f) : float4(Dir, 0.0f);
 	const float4 PrevClip = mul(Previous, PrevRelativeToClip);
 	const float2 PrevUV = PrevClip.xy / PrevClip.w * float2(0.5f, -0.5f) + 0.5f;
 
@@ -198,29 +273,43 @@ void TemporalPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target
 	if (!bValid)
 	{
 		// Nothing to rebuild from: the pixels not marched this frame take this frame's samples, spread, and
-		// their depth spread the same way. A spread colour with its own block's depth puts the edge of a
+		// their depth from the same texels. A spread colour with its own block's depth puts the edge of a
 		// neighbouring cloud on the pixel with no distance, which the composite draws over the cockpit.
-		OutColor = bFresh ? Colour : CurrentColor.SampleLevel(LinearSampler, UV, 0.0f);
-		OutDepth = bFresh ? Depth : CurrentDepth.SampleLevel(LinearSampler, UV, 0.0f);
+		// March texel k holds output pixel k * Stride + phase, not the centre of its block.
+		const float2 MarchTexel = (SvPosition.xy - Checker.xy - 0.5f) / Checker.z + 0.5f;
+		OutColor = bFresh ? Colour : CurrentColor.SampleLevel(LinearSampler, MarchTexel / MarchSize, 0.0f);
+		OutDepth = bFresh ? Depth : MobCloudPassDepthMax(CurrentDepth, MarchTexel, LastBlock);
+		OutCount = bFresh ? 1.0f : 0.0f;
 		return;
 	}
 
-	const float4 Unclamped = HistoryColor.SampleLevel(LinearSampler, PrevUV, 0.0f);
-	const float4 History = clamp(Unclamped, Low, High);
-	const float4 HistoryDepths = HistoryDepth.SampleLevel(LinearSampler, PrevUV, 0.0f);
+	const float4 Unclamped = MobCloudPassFinite(MobCloudPassHistory(HistoryColor, LinearSampler, PrevUV, OutputSize));
+	const float4 HistoryDepths = MobCloudPassFinite(MobCloudPassDepthMax(HistoryDepth, PrevUV * OutputSize, int2(OutputSize) - 1));
+	const float Count = MobCloudPassFinite(HistoryCount.Load(int3(clamp(int2(PrevUV * OutputSize), int2(0, 0), int2(OutputSize) - 1), 0))).x;
 
-	// A pixel not marched this frame only has its neighbours' samples to be clamped against, and
-	// against a billow smaller than the gap between them that clamp throws the history away. While
-	// the image holds still it keeps its history whole; the clamp comes in as the picture moves.
-	const float Moved = saturate(length((PrevUV - UV) * OutputSize) * 0.5f);
-	OutColor = bFresh ? lerp(Colour, History, HistoryWeight) : lerp(Unclamped, History, Moved);
+	// Turning the camera reprojects exactly, so a turn of any speed keeps the history whole and the march's
+	// noise stays averaged away. Only moving the camera can put the history in the wrong place: by the
+	// parallax between the near and far side of the cloud, as a share of a pixel. That is what clips the
+	// history and shortens the average.
+	const float Spread = max(Depth.y - Depth.x, HistoryDepths.y - HistoryDepths.x) / MOB_CLOUD_DEPTH_SCALE;
+	const float Parallax = Colour.a > 0.01f
+		? length(CamDelta.xyz) * Spread / max(Distance * Distance, 1.0f) / max(OutputPixelAngle, 1e-6f)
+		: 0.0f;
+	const float Moved = saturate(Parallax * 0.5f - 0.25f);
+	const float4 History = lerp(Unclamped, clamp(Unclamped, Low, High), Moved);
+	const float Kept = Count * lerp(1.0f, 0.5f, Moved);
+
+	// Each march counts as one more sample of the average, until the history is HistoryWeight of it.
+	const float Weight = min(Kept / (Kept + 1.0f), HistoryWeight);
+	OutColor = bFresh ? lerp(Colour, History, Weight) : History;
+	OutCount = bFresh ? min(Kept + 1.0f, MOB_CLOUD_MAX_COUNT) : Kept;
 
 	// Depth goes with whichever colour the pixel kept. A blend with an empty sample's zero would drag the
 	// cloud towards the camera, and a cloud carried from history with this frame's empty depth reads as
 	// cloud of unknown distance, which the composite draws over everything, the cockpit included.
 	const bool bCurrentDepth = Colour.a > 0.01f && Depth.y > 0.0f;
 	const bool bHistoryDepth = HistoryDepths.y > 0.0f;
-	const float4 Blended = bFresh ? lerp(Depth, HistoryDepths, HistoryWeight) : HistoryDepths;
-	const float4 Kept = bCurrentDepth && bHistoryDepth ? Blended : (bHistoryDepth ? HistoryDepths : Depth);
-	OutDepth = OutColor.a > 0.01f ? Kept : Depth;
+	const float4 Blended = bFresh ? lerp(Depth, HistoryDepths, Weight) : HistoryDepths;
+	const float4 KeptDepth = bCurrentDepth && bHistoryDepth ? Blended : (bHistoryDepth ? HistoryDepths : Depth);
+	OutDepth = OutColor.a > 0.01f ? KeptDepth : Depth;
 }

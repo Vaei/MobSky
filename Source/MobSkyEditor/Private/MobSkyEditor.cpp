@@ -124,6 +124,16 @@ TSharedRef<SWidget> FMobSkyEditorModule::BuildMenu()
 		LOCTEXT("PlaceVolumeTip", "A bank of cloud that stays where it is put. Give it an emissive colour for a nebula."),
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("ClassIcon.VolumetricCloud")),
 		FUIAction(FExecuteAction::CreateStatic(&FMobSkyEditorModule::Place, AMobCloud::StaticClass(), true)));
+	Menu.AddMenuEntry(
+		LOCTEXT("PlaceDayCycle", "Day Cycle"),
+		LOCTEXT("PlaceDayCycleTip", "The time of day: turns the level's directional light into the sun and moon and drives the sky's look. One per level."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("ClassIcon.DirectionalLight")),
+		FUIAction(FExecuteAction::CreateStatic(&FMobSkyEditorModule::Place, AMobDayCycle::StaticClass(), false)));
+	Menu.AddMenuEntry(
+		LOCTEXT("PlaceWeather", "Weather"),
+		LOCTEXT("PlaceWeatherTip", "Clear, hazy, overcast, rain and storm: drives the clouds, rain, wind, lightning and wetness. One per level."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("ClassIcon.ExponentialHeightFog")),
+		FUIAction(FExecuteAction::CreateStatic(&FMobSkyEditorModule::Place, AMobWeather::StaticClass(), false)));
 	Menu.EndSection();
 
 	Menu.BeginSection(TEXT("MobSkyBuild"), LOCTEXT("BuildSection", "Build"));

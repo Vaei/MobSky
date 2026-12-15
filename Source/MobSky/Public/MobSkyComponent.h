@@ -4,6 +4,8 @@
 
 #include "CoreMinimal.h"
 #include "Components/StaticMeshComponent.h"
+#include "MobCloudTypes.h"
+#include "MobDayCycleTypes.h"
 #include "MobSkyComponent.generated.h"
 
 class UMaterialInstanceDynamic;
@@ -51,6 +53,13 @@ struct MOBSKY_API FMobSkyNebula
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Nebula")
 	float Seed = 0.f;
+
+	/**
+	 * How far away it is: the nearer, the more it moves against the stars as the camera moves, and the more
+	 * its near and far sides part. 0 puts it infinitely far, with no parallax.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Nebula", meta=(Units="Centimeters", ClampMin="0"))
+	float Distance = 20000000.f;
 };
 
 /**
@@ -118,7 +127,7 @@ public:
 	float HorizonExponent = 4.f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Atmosphere", meta=(Units="Degrees", UIMin="0.1", UIMax="3", ClampMin="0.01"))
-	float SunRadius = 0.5f;
+	float SunRadius = 1.f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Atmosphere", meta=(ClampMin="0"))
 	float SunIntensity = 20.f;
@@ -128,6 +137,32 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Atmosphere", meta=(ClampMin="0"))
 	float HaloIntensity = 0.8f;
+
+	/** How far the sun's rim melts into the sky: 0 is a hard edge, 1 a soft milky ball. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="1", ClampMin="0", ClampMax="1"))
+	float SunSoftness = 0.35f;
+
+	/** How much the sun wavers near the horizon, its rows sliding sideways as through rising heat. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="2", ClampMin="0"))
+	float SunShimmer = 1.f;
+
+	/** Thin strips of air cut across the lower half of a setting sun. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="1", ClampMin="0", ClampMax="1"))
+	float SunBands = 0.6f;
+
+	/** The milky glow that whitens the sun's middle and spills past its rim. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="1", ClampMin="0", ClampMax="1"))
+	float SunMilk = 0.5f;
+
+	/** The same for the moon, which a day cycle draws. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="1", ClampMin="0", ClampMax="1"))
+	float MoonSoftness = 0.4f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="2", ClampMin="0"))
+	float MoonShimmer = 0.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Sun and Moon", meta=(UIMin="0", UIMax="1", ClampMin="0", ClampMax="1"))
+	float MoonMilk = 0.6f;
 
 	/** How thick the band of air on the planet's rim looks from above it. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Atmosphere", meta=(UIMin="0.001", UIMax="0.1", ClampMin="0.0001"))
@@ -267,6 +302,56 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Lens Flare", AdvancedDisplay, meta=(EditCondition="bLensFlare", ClampMin="0.001"))
 	float FlareEdgeMargin = 0.08f;
 
+	/**
+	 * Draws the air between the camera and the world. Distance turns blue and pale and fades into the sky
+	 * behind it, thinner the higher it is seen from. The cloud layers fade through the same air.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze")
+	bool bHaze = true;
+
+	/** Clean air, against Earth's at sea level. Thicker air turns distance blue sooner. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", meta=(EditCondition="bHaze", UIMin="0", UIMax="10", ClampMin="0"))
+	float AirDensity = 1.f;
+
+	/**
+	 * Water droplets, dust and smoke, against the clearest day's. How far you can see: 1 is about 100 km,
+	 * 4 about 35 km, 20 a smoggy city's 8 km.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", meta=(EditCondition="bHaze", UIMin="0", UIMax="40", ClampMin="0"))
+	float HazeDensity = 4.f;
+
+	/** Height over which the haze thins by e. Low keeps it in the valleys and lets peaks stand clear of it. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", meta=(EditCondition="bHaze", Units="Centimeters", ClampMin="1000"))
+	float HazeHeight = 120000.f;
+
+	/** What the haze scatters of the light it stops: pale grey for water, warm for dust, brown for smog. The rest is absorbed. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", meta=(EditCondition="bHaze", HideAlphaChannel))
+	FLinearColor HazeAlbedo = FLinearColor(0.9f, 0.9f, 0.9f);
+
+	/** How strongly the haze glows round the sun. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", meta=(EditCondition="bHaze", UIMin="0", UIMax="1", ClampMin="0"))
+	float HazeSunScatter = 0.2f;
+
+	/** How much of its light the haze throws forward, which is how tight the glow round the sun is. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", meta=(EditCondition="bHaze", UIMin="0", UIMax="0.95", ClampMin="0", ClampMax="0.99"))
+	float HazeAnisotropy = 0.76f;
+
+	/** Height over which clean air thins by e. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", AdvancedDisplay, meta=(EditCondition="bHaze", Units="Centimeters", ClampMin="1000"))
+	float AirHeight = 800000.f;
+
+	/** Clean air's scattering per channel, scaled by AirScatteringScale. Blue scatters most, which is why the sky and distance are blue. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", AdvancedDisplay, meta=(EditCondition="bHaze", HideAlphaChannel))
+	FLinearColor AirScattering = FLinearColor(0.175f, 0.409f, 1.f);
+
+	/** Clean air's scattering per kilometre at sea level. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", AdvancedDisplay, meta=(EditCondition="bHaze", ClampMin="0"))
+	float AirScatteringScale = 0.0331f;
+
+	/** The clearest day's haze extinction per kilometre at the ground, which HazeDensity scales. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Haze", AdvancedDisplay, meta=(EditCondition="bHaze", ClampMin="0"))
+	float HazeExtinctionScale = 0.0233f;
+
 	/** Bakes the galaxy and nebulae into a cube at BeginPlay, so a game never marches them per pixel. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Cost")
 	bool bBakeSpace = true;
@@ -321,6 +406,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category="Sky")
 	void BakeSpace();
 
+	/** The haze as MPC_MobSky carries it, seen from a camera at ViewZ. All zero extinction while bHaze is off. */
+	void PackHaze(float ViewZ, FLinearColor (&Out)[MobSkyParams::HazeVectorCount]) const;
+
 	/** How much air is above a height: 1 at GroundZ, 0 at VacuumZ, thinning fastest near the ground. */
 	UFUNCTION(BlueprintPure, Category="Sky")
 	float GetAirAmount(float WorldZ) const;
@@ -333,6 +421,18 @@ public:
 
 	/** Recaptures the sky light and the panorama when the sky has changed enough. The subsystem calls this every frame. */
 	void TickEnvironment(float DeltaTime, const FVector& ViewLocation, const FVector& KeyDirection);
+
+	/**
+	 * Takes the sky's colours, sun, moon, ambient, sky light and haze from a day cycle instead of the authored
+	 * values, until ClearDrive. The day cycle calls this every tick.
+	 */
+	void SetDrive(const FMobSkyDrive& InDrive);
+
+	/** Goes back to the authored look. */
+	void ClearDrive();
+
+	/** What a day cycle is driving, or null while the authored look holds. */
+	const FMobSkyDrive* GetDrive() const { return bDriven ? &Drive : nullptr; }
 
 	/** Recaptures the sky light and the panorama on the next tick, however little the sky has changed. */
 	UFUNCTION(BlueprintCallable, Category="Sky")
@@ -349,6 +449,16 @@ public:
 
 protected:
 	void ApplyParameters(UMaterialInstanceDynamic* Target) const;
+
+	/** Writes the driven look over the authored one, or switches the dome back to the authored look. */
+	void ApplyDrive(UMaterialInstanceDynamic* Target) const;
+
+	FMobSkyDrive Drive;
+	bool bDriven = false;
+
+	/** The sun as of the last environment capture, and real seconds since it. */
+	FVector CapturedSun = FVector::ZeroVector;
+	float SinceCapture = 0.f;
 	UMaterialInstanceDynamic* MakeInstance(UMaterialInterface* Parent);
 
 	UPROPERTY(Transient)

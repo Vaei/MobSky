@@ -36,8 +36,8 @@ namespace MobCloudRendering
 
 	static TAutoConsoleVariable<float> CVarHistory(
 		TEXT("mob.Clouds.History"),
-		0.9f,
-		TEXT("How much of the previous frame each frame keeps. Higher is smoother and trails more."),
+		0.985f,
+		TEXT("The most a pixel's history may count for against a new march of it. A still view averages about 1 / (1 - this) marches, 0.985 about 66; lower settles faster on fast-changing cloud and shows more noise."),
 		ECVF_RenderThreadSafe);
 
 	bool IsEnabled()
@@ -72,7 +72,7 @@ public:
 		SHADER_PARAMETER(FVector4f, KeyDir)
 		SHADER_PARAMETER(FVector4f, KeyColor)
 		SHADER_PARAMETER(FVector4f, Ambient)
-		SHADER_PARAMETER(FVector4f, Haze)
+		SHADER_PARAMETER_ARRAY(FVector4f, HazeParams, [MobSkyParams::HazeVectorCount])
 		SHADER_PARAMETER(float, PixelAngle)
 		SHADER_PARAMETER(FVector4f, Checker)
 		SHADER_PARAMETER(FVector2f, SubPixel)
@@ -108,6 +108,9 @@ public:
 		SHADER_PARAMETER(int32, bHistoryValid)
 		SHADER_PARAMETER(FVector4f, Checker)
 		SHADER_PARAMETER(FVector2f, MarchSize)
+		SHADER_PARAMETER(FVector4f, WindDelta)
+		SHADER_PARAMETER(float, OutputPixelAngle)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryCount)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, CurrentColor)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, CurrentDepth)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryColor)
@@ -182,7 +185,7 @@ void FMobCloudViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneVie
 	}
 
 	Next.ViewKey = InView.State->GetViewKey();
-	Next.HistoryWeight = FMath::Clamp(MobCloudRendering::CVarHistory.GetValueOnGameThread(), 0.f, 0.98f);
+	Next.HistoryWeight = FMath::Clamp(MobCloudRendering::CVarHistory.GetValueOnGameThread(), 0.f, 0.99f);
 
 	TWeakPtr<FMobCloudViewExtension, ESPMode::ThreadSafe> Weak = StaticCastSharedRef<FMobCloudViewExtension>(AsShared());
 	ENQUEUE_RENDER_COMMAND(MobCloudFrame)([Weak, Next](FRHICommandListImmediate&)
@@ -233,7 +236,8 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 	// Clip space to a direction from the camera, and back again for last frame, with the camera's own
 	// position taken out so neither loses precision a long way from the origin.
 	const FViewMatrices& Matrices = InView.ViewMatrices;
-	const FMatrix RelativeToClip = Matrices.GetWorldToView().RemoveTranslation() * Matrices.GetViewToClipNoAA();
+	// ViewToClipNoAA is only saved once the renderer sets the view up, after this runs; nothing jitters this projection yet
+	const FMatrix RelativeToClip = Matrices.GetWorldToView().RemoveTranslation() * Matrices.GetViewToClip();
 	const FMatrix44f ClipToRelative(RelativeToClip.Inverse());
 	const FVector Camera = Matrices.GetViewOrigin();
 
@@ -278,20 +282,26 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 		Parameters->ClipToRelative = ClipToRelative;
 		Parameters->CamWorld = FVector4f(FVector3f(Camera), 0.f);
 		Parameters->OutputSize = FVector2f(Size);
-		Parameters->FrameJitter = FMath::Frac(FrameIndex * 0.61803398875f);
 		Parameters->Checker = Checker;
 
-		// R2 sequence, stepped once per visit so a checkerboarded pixel still sees every offset.
-		const float Visit = static_cast<float>(FrameIndex / (Stride * Stride));
-		Parameters->SubPixel = FVector2f(FMath::Frac(Visit * 0.7548776662f), FMath::Frac(Visit * 0.5698402910f)) - 0.5f;
+		// Both sequences step once per visit, so a checkerboarded pixel sees every offset in turn. Stepped
+		// per frame, a pixel marched every fourth frame would advance its march offset by four times the
+		// golden ratio, close to a half, and swing between two offsets that never average out.
+		// In double: a float product loses its fraction once the frame count passes a few million.
+		const double Visit = static_cast<double>(FrameIndex / (Stride * Stride));
+		Parameters->FrameJitter = static_cast<float>(FMath::Frac(Visit * 0.61803398875));
+		Parameters->SubPixel = FVector2f(static_cast<float>(FMath::Frac(Visit * 0.7548776662)), static_cast<float>(FMath::Frac(Visit * 0.5698402910))) - 0.5f;
 		Parameters->Time = Current.Time;
 		Parameters->KeyDir = Current.KeyDir;
 		Parameters->KeyColor = Current.KeyColor;
 		Parameters->Ambient = Current.Ambient;
-		Parameters->Haze = Current.Haze;
+		for (int32 Index = 0; Index < MobSkyParams::HazeVectorCount; ++Index)
+		{
+			Parameters->HazeParams[Index] = Current.Haze[Index];
+		}
 
 		// One of the pass's own pixels, which are larger than the screen's.
-		Parameters->PixelAngle = 2.f / (Size.Y * static_cast<float>(Matrices.GetViewToClipNoAA().M[1][1]));
+		Parameters->PixelAngle = 2.f / (Size.Y * static_cast<float>(Matrices.GetViewToClip().M[1][1]));
 		Parameters->ShapeTex = Current.Shape->TextureRHI;
 		Parameters->ShapeTexSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
 		Parameters->DetailTex = Current.Detail->TextureRHI;
@@ -307,13 +317,24 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 	}
 
 	// History from another view or another size is worse than none.
-	const bool bHistoryValid = HistoryColor.IsValid() && HistoryDepth.IsValid() && HistoryKey == Current.ViewKey
-		&& HistoryColor->GetDesc().Extent == Size && HistoryStride == Stride;
+	const bool bHistoryValid = HistoryColor.IsValid() && HistoryDepth.IsValid() && HistoryCount.IsValid()
+		&& HistoryKey == Current.ViewKey && HistoryColor->GetDesc().Extent == Size && HistoryStride == Stride;
 
 	FRDGTextureRef PreviousColor = bHistoryValid ? GraphBuilder.RegisterExternalTexture(HistoryColor) : MarchColor;
 	FRDGTextureRef PreviousDepth = bHistoryValid ? GraphBuilder.RegisterExternalTexture(HistoryDepth) : MarchDepth;
 	FRDGTextureRef ResolvedColor = GraphBuilder.CreateTexture(ColorDesc, TEXT("MobClouds.Color"));
 	FRDGTextureRef ResolvedDepth = GraphBuilder.CreateTexture(DepthDesc, TEXT("MobClouds.Depth"));
+	const FRDGTextureDesc CountDesc = FRDGTextureDesc::Create2D(Size, PF_R16F, FClearValueBinding::Black,
+		TexCreate_RenderTargetable | TexCreate_ShaderResource);
+	FRDGTextureRef ResolvedCount = GraphBuilder.CreateTexture(CountDesc, TEXT("MobClouds.Count"));
+	// Read only where the history is valid; any texture stands in otherwise.
+	FRDGTextureRef PreviousCount = bHistoryValid ? GraphBuilder.RegisterExternalTexture(HistoryCount) : MarchDepth;
+
+	// The nearest layer's drift since last frame, so the history follows the cloud and not only the camera.
+	// The shapes move against the wind at a little under its speed. A wrapped or paused clock gives no drift.
+	const float TimeStep = Current.Flags[0].Z - PrevTime;
+	const float Drift = FMath::Abs(TimeStep) < 0.5f ? TimeStep : 0.f;
+	const FVector4f WindDelta(-0.75f * Current.C[0].X * Drift, -0.75f * Current.C[0].Y * Drift, 0.f, 0.f);
 
 	{
 		FMobCloudTemporalPS::FParameters* Parameters = GraphBuilder.AllocParameters<FMobCloudTemporalPS::FParameters>();
@@ -321,9 +342,10 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 		Parameters->PrevRelativeToClip = PrevRelativeToClip;
 		Parameters->CamDelta = FVector4f(FVector3f(Camera - PrevCamera), 0.f);
 		Parameters->OutputSize = FVector2f(Size);
-		// A pixel is marched once every Stride squared frames, so its fresh sample stands in for that many
-		// and the history it is blended with has to count for correspondingly less.
-		Parameters->HistoryWeight = FMath::Pow(Current.HistoryWeight, static_cast<float>(Stride * Stride));
+		Parameters->HistoryWeight = Current.HistoryWeight;
+		Parameters->WindDelta = WindDelta;
+		Parameters->OutputPixelAngle = 2.f / (Size.Y * static_cast<float>(Matrices.GetViewToClip().M[1][1]));
+		Parameters->HistoryCount = PreviousCount;
 		Parameters->Checker = Checker;
 		Parameters->MarchSize = FVector2f(MarchSize);
 		Parameters->bHistoryValid = bHistoryValid ? 1 : 0;
@@ -334,6 +356,7 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 		Parameters->LinearSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->RenderTargets[0] = FRenderTargetBinding(ResolvedColor, ERenderTargetLoadAction::ENoAction);
 		Parameters->RenderTargets[1] = FRenderTargetBinding(ResolvedDepth, ERenderTargetLoadAction::ENoAction);
+		Parameters->RenderTargets[2] = FRenderTargetBinding(ResolvedCount, ERenderTargetLoadAction::ENoAction);
 
 		TShaderMapRef<FMobCloudTemporalPS> PixelShader(ShaderMap);
 		FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap, RDG_EVENT_NAME("Temporal"),
@@ -342,6 +365,7 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 
 	GraphBuilder.QueueTextureExtraction(ResolvedColor, &HistoryColor);
 	GraphBuilder.QueueTextureExtraction(ResolvedDepth, &HistoryDepth);
+	GraphBuilder.QueueTextureExtraction(ResolvedCount, &HistoryCount);
 
 	// Copied into the targets the composite material samples. They have to be assets, or a material
 	// could not name them.
@@ -356,5 +380,6 @@ void FMobCloudViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 	HistoryStride = Stride;
 	PrevRelativeToClip = FMatrix44f(RelativeToClip);
 	PrevCamera = Camera;
+	PrevTime = Current.Flags[0].Z;
 	++FrameIndex;
 }

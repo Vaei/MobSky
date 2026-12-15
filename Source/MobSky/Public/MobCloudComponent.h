@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/StaticMeshComponent.h"
 #include "MobCloudTypes.h"
+#include "MobWeatherTypes.h"
 #include "MobCloudComponent.generated.h"
 
 class UMaterialInstanceDynamic;
@@ -17,7 +18,7 @@ struct FMobCloudPacked
 	FLinearColor Emissive;
 	FLinearColor Extent;
 
-	/** Detail and shadow on or off, for the render pass; the material has them as permutations. */
+	/** Detail and shadow on or off, for the render pass, which the material has as permutations; the layer's wind clock in z. */
 	FLinearColor Flags;
 };
 
@@ -163,10 +164,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Lighting", meta=(UIMin="0", UIMax="1", ClampMin="0", ClampMax="1"))
 	float Powder = 0.6f;
 
-	/** World units of sea level air over which a cloud has faded halfway into the horizon. Thinner air hazes less. */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Lighting", meta=(ClampMin="1000"))
-	float HazeDistance = 4000000.f;
-
 	/** How many samples the march takes. Spaced finer near the camera than far away. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Cost", meta=(UIMin="8", UIMax="96", ClampMin="4", ClampMax="96"))
 	int32 StepCount = 48;
@@ -184,8 +181,18 @@ public:
 	UFUNCTION(BlueprintCallable, Category="Clouds")
 	void SetDensity(float NewDensity);
 
-	/** Everything the shaders read, packed the way they read it. */
+	/** Everything the shaders read, packed the way they read it, with the weather laid over the authored values. */
 	FMobCloudPacked Pack() const;
+
+	/** Lays a weather system's changes over the authored values until ClearWeather. */
+	void SetWeather(const FMobCloudWeather& InWeather);
+	void ClearWeather();
+
+	/**
+	 * Moves the layer's own clock on. The layer drifts by its wind times this clock, so the wind can change
+	 * speed without every cloud jumping to where the new speed would have put it. The subsystem calls this.
+	 */
+	void AdvanceWind(float DeltaTime);
 
 	/** Centres a layer on the view. The subsystem calls this every frame; a volume ignores it. */
 	void FitToView(const FVector& ViewLocation);
@@ -208,4 +215,8 @@ protected:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> InstanceParent;
+
+	FMobCloudWeather Weather;
+	/** Seconds of drift at the authored wind. Wrapped, so it keeps its fraction through a long session. */
+	double WindClock = 0.0;
 };

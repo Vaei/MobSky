@@ -42,11 +42,8 @@ PANORAMA_TARGET_PATH = TEX_ROOT + '/RT_MobSkyPanorama'
 COLLECTION_NAME = 'MPC_MobSky'
 COLLECTION_PATH = MAT_ROOT + '/' + COLLECTION_NAME
 
-# What the sky tells the clouds. The subsystem writes these; additive only, like MobLights' collection.
+# What the sky tells the clouds and the haze. The subsystem writes these; additive only, like MobLights' collection.
 COLLECTION_VECTORS = [
-    # The horizon's lit colour in rgb, and how much air is above the camera in a.
-    ('HazeColor', (0.6, 0.75, 0.95, 1.0)),
-
     # The deck the sky paints past the layer's reach: weather scale, coverage, planet weather scale
     # and amount; then wind, where the painted deck takes over, and the deck's height.
     ('FarCloudsA', (3000000.0, 0.0, 150000000.0, 0.6)),
@@ -54,12 +51,29 @@ COLLECTION_VECTORS = [
 
     # The lowest base of any visible layer, in x. Far below the world when there is none.
     ('CloudFloor', (-1.0e9, 0.0, 0.0, 0.0)),
+
+    # The haze, as UMobSkyComponent::PackHaze fills it and MobHazeUnpack in MobHaze.ush reads it: clean
+    # air's extinction per centimetre and scale height; haze albedo and extinction; haze scale height,
+    # anisotropy, sun scatter and the depth past which a pixel is sky; ground Z and planet radius; then
+    # the dome's zenith, horizon, sunset and night colours with its horizon exponent, halo exponent, halo
+    # intensity and the air above the camera. Zero extinction until a sky publishes.
+    ('HazeRayleigh', (0.0, 0.0, 0.0, 800000.0)),
+    ('HazeMie', (0.9, 0.9, 0.9, 0.0)),
+    ('HazeShape', (120000.0, 0.76, 0.2, 45000000.0)),
+    ('HazeGround', (0.0, 637100000.0, 0.0, 0.0)),
+    ('HazeSkyA', (0.12, 0.3, 0.8, 4.0)),
+    ('HazeSkyB', (0.6, 0.75, 0.95, 250.0)),
+    ('HazeSkyC', (1.0, 0.42, 0.15, 0.8)),
+    ('HazeSkyD', (0.004, 0.006, 0.015, 1.0)),
 ]
+HAZE_VECTORS = ['HazeRayleigh', 'HazeMie', 'HazeShape', 'HazeGround', 'HazeSkyA', 'HazeSkyB', 'HazeSkyC', 'HazeSkyD']
+HAZE_INPUTS = ['HazeR', 'HazeM', 'HazeS', 'HazeG', 'HazeA', 'HazeB', 'HazeC', 'HazeD']
 DEFAULT_CUBE_PATH = '/Engine/EngineResources/DefaultTextureCube'
 
 CLOUD_INCLUDES = ['/MobSky/Public/MobCloud.ush']
 SKY_INCLUDES = ['/MobSky/Public/MobSky.ush']
 FLARE_INCLUDES = ['/MobSky/Public/MobLensFlare.ush']
+HAZE_INCLUDES = ['/MobSky/Public/MobHaze.ush']
 
 
 def _log(msg):
@@ -67,7 +81,9 @@ def _log(msg):
 
 
 def save(asset):
-    EAL.save_loaded_asset(asset, only_if_is_dirty=False)
+    # save_loaded_asset can return False and write nothing, with no error in the log.
+    if not unreal.EditorLoadingAndSavingUtils.save_packages([asset.get_outermost()], False):
+        raise RuntimeError('could not save ' + asset.get_path_name())
 
 
 def _get_or_create_material(name):
@@ -110,6 +126,12 @@ def _view_inputs(mat):
     cam_world = _mask(mat, cam_pos, 'rgb', 100, 800)
     screen_uv = _expr(mat, unreal.MaterialExpressionScreenPosition, 0, 900)
     return pixel_rel, surface_rel, cam_pos, cam_world, screen_uv
+
+
+def _haze_params(mat, sky_collection, x, y):
+    """The eight haze vectors from MPC_MobSky, keyed by the Custom node input that takes each."""
+    return {name: _collection_param(mat, sky_collection, param, x, y + index * 30)
+            for index, (name, param) in enumerate(zip(HAZE_INPUTS, HAZE_VECTORS))}
 
 
 # ---------------------------------------------------------------------------
@@ -181,10 +203,8 @@ Cloud.PhaseBlend = E.z;
 Cloud.AmbientBottom = E.w;
 Cloud.ShadowDistance = F.x;
 Cloud.EdgeFade = F.y;
-Cloud.HazeDistance = F.z;
 Cloud.Powder = F.w;
-Cloud.HazeColor = Haze.rgb;
-Cloud.Air = Haze.a;
+Cloud.Gloom = F.z;
 Cloud.PixelAngle = 2.0f / (View.ViewSizeAndInvSize.y * View.ViewToClip[1][1]);
 Cloud.MacroScale = G.x;
 Cloud.MacroAmount = G.y;
@@ -195,13 +215,14 @@ Cloud.CamWorld = CamWorld;
 Cloud.KeyDir = normalize(KeyDir + float3(0.0f, 0.0f, 1e-5f));
 Cloud.KeyColor = KeyColor;
 Cloud.Ambient = Ambient;
+Cloud.Haze = MobHazeUnpack(HazeR, HazeM, HazeS, HazeG, HazeA, HazeB, HazeC, HazeD, Cloud.KeyDir, KeyColor, CamWorld.z);
 Cloud.ScatterColor = Scatter;
 Cloud.EmissiveColor = Emissive;
 Cloud.UseDetail = UseDetail;
 Cloud.UseShadow = UseShadow;
 Cloud.IsVolume = IsVolume;
 
-const float2 Pixel = floor(ScreenUV * View.ViewSizeAndInvSize.xy);
+const float2 Pixel = floor(ScreenUV * View.ViewSizeAndInvSize.xy + View.ViewRectMin.xy);
 
 float2 Depths;
 const float4 Result = MobCloudMarch(PixelPos, SurfacePos, CentrePos, AxisX, AxisY, AxisZ, ExtentValue,
@@ -214,8 +235,8 @@ return MobCloudQuadAverage(Result, Pixel);
 
 CLOUD_INPUTS = ['PixelPos', 'SurfacePos', 'CentrePos', 'AxisX', 'AxisY', 'AxisZ', 'ExtentValue',
                 'ScreenUV', 'CamWorld', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'Scatter', 'Emissive',
-                'KeyDir', 'KeyColor', 'Ambient', 'TimeValue', 'Haze',
-                'UseDetail', 'UseShadow', 'IsVolume', 'ShapeTex', 'DetailTex', 'WeatherTex']
+                'KeyDir', 'KeyColor', 'Ambient', 'TimeValue',
+                'UseDetail', 'UseShadow', 'IsVolume', 'ShapeTex', 'DetailTex', 'WeatherTex'] + HAZE_INPUTS
 
 
 def build_cloud_material():
@@ -266,7 +287,7 @@ def build_cloud_material():
         'E': _vector(mat, 'CloudE', (0.6, -0.25, 0.35, 0.3), group, 0, 1240,
                      'Phase forward, phase back, phase blend, ambient bottom.'),
         'F': _vector(mat, 'CloudF', (200000, 0.4, 4000000, 0.6), group, 0, 1300,
-                     'Shadow distance, edge fade, haze distance, powder.'),
+                     'Shadow distance, edge fade, unused, powder.'),
         'G': _vector(mat, 'CloudG', (60000000, 0.8, 0.3, 0.6), group, 0, 1330,
                      'Macro weather scale, macro weather amount, shear, variety.'),
     }
@@ -278,7 +299,7 @@ def build_cloud_material():
     key_color = _mask(mat, _collection_param(mat, collection, 'KeyColor', 0, 1660), 'rgb', 100, 1660)
     ambient = _mask(mat, _collection_param(mat, collection, 'AmbientColor', 0, 1720), 'rgb', 100, 1720)
     fog_time = _collection_param(mat, collection, 'FogTime', 0, 1780)
-    haze = _collection_param(mat, sky_collection, 'HazeColor', 0, 1840)
+    haze = _haze_params(mat, sky_collection, 0, 1840)
 
     group_tex = '10 - Noise'
     shape_tex = _texture_object(mat, 'ShapeTexture', SHAPE_PATH, group_tex, 0, 1900,
@@ -305,7 +326,7 @@ def build_cloud_material():
         'ScreenUV': screen_uv, 'CamWorld': cam_world,
         'Scatter': scatter, 'Emissive': emissive,
         'KeyDir': key_dir, 'KeyColor': key_color, 'Ambient': ambient, 'TimeValue': fog_time,
-        'Haze': haze,
+        **haze,
         'UseDetail': _one_zero(mat, b_detail, 400, 2100),
         'UseShadow': _one_zero(mat, b_shadow, 400, 2160),
         'IsVolume': _one_zero(mat, b_volume, 400, 2220),
@@ -357,7 +378,7 @@ def build_render_targets():
 # The pass stores depth in tens of metres, to fit half floats; MOB_CLOUD_DEPTH_SCALE in MobCloudPass.usf.
 _CODE_COMPOSITE = """
 const float4 Cloud = ColorTex.SampleLevel(ColorTexSampler, ScreenUV, 0.0f);
-const float2 Depths = DepthTex.SampleLevel(DepthTexSampler, ScreenUV, 0.0f).rg * 1000.0f;
+const float2 Depths = MobCloudCompositeDepths(DepthTex, ScreenUV, 1000.0f);
 
 // Only the cloud in front of the surface covers it, so a ship inside a cloud is covered by the part
 // of it between the ship and the camera.
@@ -392,7 +413,7 @@ def build_composite_material():
 
     node = custom(mat, _CODE_COMPOSITE, CMOT.CMOT_FLOAT4, ['ScreenUV', 'SurfacePos', 'ColorTex', 'DepthTex', 'CamZ', 'Floor'],
                   [], 800, 0, 'The render pass result, put in front of or behind the scene.')
-    node.set_editor_property('include_file_paths', [])
+    node.set_editor_property('include_file_paths', CLOUD_INCLUDES)
     for name, expr in {'ScreenUV': screen_uv, 'SurfacePos': surface_rel,
                        'ColorTex': color_tex, 'DepthTex': depth_tex, 'CamZ': cam_z, 'Floor': floor}.items():
         link(expr, '', node, name)
@@ -405,6 +426,70 @@ def build_composite_material():
     save(mat)
     _log('M_MobCloudComposite: %d nodes' % len(MEL.get_material_expressions(mat)))
     return mat
+
+
+# ---------------------------------------------------------------------------
+# M_MobHazeTransmit and M_MobHazeInscatter
+# ---------------------------------------------------------------------------
+
+# Two passes because a translucent material blends with one alpha for every channel, and the air dims
+# blue more than red: the first multiplies the scene by the transmittance, the second adds the light.
+_CODE_HAZE = """
+// The dome carries its own air, and nothing past SkyDepth stands in front of it.
+if (SceneZ > HazeS.w)
+{
+    return Transmit > 0.5f ? 1.0f : 0.0f;
+}
+
+const FMobHaze Haze = MobHazeUnpack(HazeR, HazeM, HazeS, HazeG, HazeA, HazeB, HazeC, HazeD, KeyDir, KeyColor, CamZ);
+float3 Transmittance;
+float3 Inscatter;
+MobHazeAlong(Haze, SurfacePos, Transmittance, Inscatter);
+return Transmit > 0.5f ? Transmittance : Inscatter;
+"""
+
+
+def _build_haze_material(name, blend_mode, transmit):
+    fog = unreal.load_asset(FOG_COLLECTION_PATH)
+    if fog is None:
+        raise RuntimeError('MPC_MobFog is missing. Run Light -> Generate Fog Materials first.')
+
+    mat = _get_or_create_material(name)
+    mat.set_editor_property('material_domain', unreal.MaterialDomain.MD_SURFACE)
+    mat.set_editor_property('shading_model', unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property('blend_mode', blend_mode)
+    mat.set_editor_property('two_sided', False)
+    mat.set_editor_property('disable_depth_test', True)
+    mat.set_editor_property('use_translucency_vertex_fog', False)
+
+    _, surface_rel, cam_pos, _, _ = _view_inputs(mat)
+    scene_z = _expr(mat, unreal.MaterialExpressionSceneDepth, 0, 1000)
+    cam_z = _mask(mat, cam_pos, 'b', 100, 1260)
+    key_dir = _mask(mat, _collection_param(mat, fog, 'KeyDirection', 0, 1600), 'rgb', 100, 1600)
+    key_color = _mask(mat, _collection_param(mat, fog, 'KeyColor', 0, 1660), 'rgb', 100, 1660)
+
+    inputs = {'SurfacePos': surface_rel, 'SceneZ': scene_z, 'CamZ': cam_z, 'KeyDir': key_dir, 'KeyColor': key_color,
+              'Transmit': _const(mat, 1.0 if transmit else 0.0, 0, 1720)}
+    inputs.update(_haze_params(mat, unreal.load_asset(COLLECTION_PATH), 0, 1840))
+
+    node = custom(mat, _CODE_HAZE, CMOT.CMOT_FLOAT3, list(inputs), [], 800, 0,
+                  'The air in front of the scene: its transmittance, or the light it scatters.')
+    node.set_editor_property('include_file_paths', HAZE_INCLUDES)
+    for input_name, expr in inputs.items():
+        link(expr, '', node, input_name)
+
+    MEL.connect_material_property(node, '', MP.MP_EMISSIVE_COLOR)
+
+    _spread(MEL.get_material_expressions(mat))
+    MEL.recompile_material(mat)
+    save(mat)
+    _log('%s: %d nodes' % (name, len(MEL.get_material_expressions(mat))))
+    return mat
+
+
+def build_haze_materials():
+    _build_haze_material('M_MobHazeTransmit', unreal.BlendMode.BLEND_MODULATE, True)
+    _build_haze_material('M_MobHazeInscatter', unreal.BlendMode.BLEND_ADDITIVE, False)
 
 
 # ---------------------------------------------------------------------------
@@ -477,10 +562,12 @@ const float3 S = float3(D.x * Cy + D.y * Sy, -D.x * Sy + D.y * Cy, D.z);
 
 const float Jitter = MobSkyHash4(uint3((uint2)(ScreenUV * View.ViewSizeAndInvSize.xy), 7u)).x;
 
-float3 Space = 0.0f;
+// The galaxy and the distant galaxies, baked or marched. The nebulae are left out of the bake and marched
+// live, because they move against the stars as the camera does.
+float3 Far = 0.0f;
 if (UseBaked > 0.5f)
 {
-    Space = SpaceTex.SampleLevel(SpaceTexSampler, D, 0.0f).rgb;
+    Far = SpaceTex.SampleLevel(SpaceTexSampler, D, 0.0f).rgb;
 }
 else
 {
@@ -497,16 +584,22 @@ else
     Galaxy.DiscColor = GalDisc;
     Galaxy.BulgeColor = GalBulge;
 
-    const float3 Far = MobSkyGalaxy(S, Galaxy, Jitter, NoiseTex, NoiseTexSampler)
+    Far = MobSkyGalaxy(S, Galaxy, Jitter, NoiseTex, NoiseTexSampler)
         + MobSkyDistantGalaxies(S, Distant.x, Distant.y, Distant.z, Distant.w);
+}
 
+float3 Space = Far;
+if (SpaceOnly < 0.5f)
+{
     FMobSkyNebula N0;
-    N0.Placement = Neb0P; N0.ColorA = Neb0A; N0.ColorB = Neb0B; N0.Params = Neb0X;
+    N0.Placement = Neb0P; N0.ColorA = Neb0A; N0.ColorB = Neb0B.rgb; N0.Params = Neb0X; N0.Distance = Neb0B.w;
     FMobSkyNebula N1;
-    N1.Placement = Neb1P; N1.ColorA = Neb1A; N1.ColorB = Neb1B; N1.Params = Neb1X;
+    N1.Placement = Neb1P; N1.ColorA = Neb1A; N1.ColorB = Neb1B.rgb; N1.Params = Neb1X; N1.Distance = Neb1B.w;
 
-    const float4 A0 = MobSkyNebula(S, N0, Jitter, NoiseTex, NoiseTexSampler);
-    const float4 A1 = MobSkyNebula(S, N1, Jitter, NoiseTex, NoiseTexSampler);
+    // The camera in space's own frame, which turns with the stars.
+    const float3 Eye = float3(CamPos.x * Cy + CamPos.y * Sy, -CamPos.x * Sy + CamPos.y * Cy, CamPos.z);
+    const float4 A0 = MobSkyNebula(S, N0, Jitter, NoiseTex, NoiseTexSampler, Eye);
+    const float4 A1 = MobSkyNebula(S, N1, Jitter, NoiseTex, NoiseTexSampler, Eye);
     Space = Far * A0.a * A1.a + A0.rgb * A1.a + A1.rgb;
 }
 
@@ -540,6 +633,25 @@ Atmos.PlanetRadius = State.z;
 Atmos.KeyDir = normalize(KeyDir + float3(0.0f, 0.0f, 1e-5f));
 Atmos.KeyColor = KeyColor;
 
+MobSkyUndriven(Atmos);
+Atmos.Driven = DaySunV.w;
+Atmos.SunDir = DaySunV.w > 0.5f ? normalize(DaySunV.xyz + float3(0.0f, 0.0f, 1e-5f)) : Atmos.KeyDir;
+Atmos.SunColor = DaySunV.w > 0.5f ? DaySunColorV.rgb : KeyColor;
+Atmos.SunSwell = max(DaySunColorV.w, 1.0f);
+Atmos.Glow = DayGlowV;
+Atmos.AfterglowColor = DayAfterV.rgb;
+Atmos.AfterglowAmount = DayAfterV.w;
+Atmos.ShadowColor = DayShadowV.rgb;
+Atmos.ShadowAmount = DayShadowV.w;
+Atmos.MoonDir = normalize(DayMoonV.xyz + float3(0.0f, 0.0f, 1e-5f));
+Atmos.MoonCos = DayMoonV.w;
+Atmos.MoonColor = DayMoonColorV.rgb;
+Atmos.MoonHalo = DayMoonColorV.w;
+Atmos.SpaceVisibility = DayNightV.x;
+Atmos.SunStyle = SunStyleV;
+Atmos.MoonStyle = MoonStyleV;
+Atmos.Time = TimeValue;
+
 const float4 FarCloud = MobSkyFarClouds(D, CamPos, Atmos, FarA, FarB, TimeValue, PixelAngle,
     WeatherTex, WeatherTexSampler);
 
@@ -553,7 +665,7 @@ SKY_VECTORS = [
     ('Sunset', 'SkySunset', (1.0, 0.42, 0.15, 1), True),
     ('Night', 'SkyNight', (0.004, 0.006, 0.015, 1), True),
     ('Ground', 'SkyGround', (0.05, 0.08, 0.12, 1), True),
-    ('SunV', 'SunA', (0.99996, 20, 250, 0.8), False),
+    ('SunV', 'SunA', (0.99985, 20, 250, 0.8), False),
     ('AtmosV', 'AtmosA', (4, 0.012, 1.2, 0), False),
     ('State', 'SkyState', (1, 0, 637100000, 0), False),
     ('StarsAV', 'StarsA', (700, 0.2, 140, 0.25), False),
@@ -568,12 +680,24 @@ SKY_VECTORS = [
     ('Distant', 'DistantA', (6, 0.35, 1.5, 0.021), False),
     ('Neb0P', 'Nebula0Placement', (0.94, 0, 0.34, 0.21), False),
     ('Neb0A', 'Nebula0ColorA', (0.9, 0.2, 0.45, 1), True),
-    ('Neb0B', 'Nebula0ColorB', (0.2, 0.5, 1, 1), True),
+    ('Neb0B', 'Nebula0ColorB', (0.2, 0.5, 1, 20000000), False),
     ('Neb0X', 'Nebula0Params', (1.5, 0.8, 0.8, 0), False),
     ('Neb1P', 'Nebula1Placement', (-0.74, 0.62, -0.26, 0.14), False),
     ('Neb1A', 'Nebula1ColorA', (0.2, 0.9, 0.6, 1), True),
-    ('Neb1B', 'Nebula1ColorB', (0.9, 0.6, 0.2, 1), True),
+    ('Neb1B', 'Nebula1ColorB', (0.9, 0.6, 0.2, 20000000), False),
     ('Neb1X', 'Nebula1Params', (1, 0.8, 0.8, 17), False),
+    # What a day cycle drives; DaySun.w is 0 until one does, which leaves the dome as authored.
+    ('DaySunV', 'DaySun', (0, 0, 1, 0), False),
+    ('DaySunColorV', 'DaySunColor', (1, 0.97, 0.9, 1), False),
+    ('DayGlowV', 'DayGlow', (0, 0.2, 2, 0), False),
+    ('DayAfterV', 'DayAfterglow', (0.9, 0.3, 0.6, 0), False),
+    ('DayShadowV', 'DayShadow', (0.2, 0.16, 0.45, 0), False),
+    ('DayMoonV', 'DayMoon', (0, 0, -1, 2), False),
+    ('DayMoonColorV', 'DayMoonColor', (3, 3.1, 3.6, 0.6), False),
+    ('DayNightV', 'DayNight', (1, 0, 0, 0), False),
+    # Softness, shimmer, bands and milk of the sun's and the moon's discs.
+    ('SunStyleV', 'SunStyle', (0.35, 1, 0.6, 0.5), False),
+    ('MoonStyleV', 'MoonStyle', (0.4, 0.5, 0, 0.6), False),
 ]
 
 SKY_INPUTS = ['PixelPos', 'ScreenUV', 'KeyDir', 'KeyColor', 'TimeValue', 'UseBaked', 'SpaceOnly',
@@ -793,6 +917,7 @@ def build_all():
     build_cloud_material()
     build_composite_material()
     build_lens_flare_material()
+    build_haze_materials()
     build_sky_material()
     build_instances()
     build_panorama_target()

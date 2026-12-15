@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "RendererInterface.h"
 #include "SceneViewExtension.h"
+#include "MobCloudTypes.h"
 
 class FTextureResource;
 class FTextureRenderTargetResource;
@@ -38,7 +39,7 @@ struct FMobCloudFrame
 	FVector4f KeyDir = FVector4f(0.f, 0.f, 1.f, 0.f);
 	FVector4f KeyColor = FVector4f(1.f, 1.f, 1.f, 1.f);
 	FVector4f Ambient = FVector4f(0.3f, 0.35f, 0.45f, 1.f);
-	FVector4f Haze = FVector4f(0.6f, 0.75f, 0.95f, 1.f);
+	FVector4f Haze[MobSkyParams::HazeVectorCount];
 	float Time = 0.f;
 	float HistoryWeight = 0.9f;
 
@@ -82,9 +83,12 @@ private:
 	FMobCloudFrame Frame;
 	TRefCountPtr<IPooledRenderTarget> HistoryColor;
 	TRefCountPtr<IPooledRenderTarget> HistoryDepth;
+	/** How many marches each pixel's history averages, which sets how much a new one counts. */
+	TRefCountPtr<IPooledRenderTarget> HistoryCount;
 	FMatrix44f PrevRelativeToClip = FMatrix44f::Identity;
 	FVector PrevCamera = FVector::ZeroVector;
 	uint32 HistoryKey = 0;
 	int32 HistoryStride = 0;
 	uint32 FrameIndex = 0;
+	float PrevTime = 0.f;
 };

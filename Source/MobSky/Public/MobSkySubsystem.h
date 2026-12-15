@@ -4,11 +4,14 @@
 
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "MobCloudTypes.h"
 #include "MobSkySubsystem.generated.h"
 
 class FMobCloudViewExtension;
 class FSceneView;
 class UMobCloudComponent;
+class UMobDayCycleComponent;
+class UMobWeatherComponent;
 class UMaterialInstanceDynamic;
 class UMobSkyComponent;
 class UStaticMeshComponent;
@@ -41,6 +44,18 @@ public:
 	/** The sky that decides the ambient: the first one registered. */
 	UMobSkyComponent* GetSky() const;
 
+	void RegisterDayCycle(UMobDayCycleComponent* DayCycle);
+	void UnregisterDayCycle(UMobDayCycleComponent* DayCycle);
+
+	/** The day cycle that drives the sky: the first one registered. */
+	UMobDayCycleComponent* GetDayCycle() const;
+
+	void RegisterWeather(UMobWeatherComponent* Weather);
+	void UnregisterWeather(UMobWeatherComponent* Weather);
+
+	/** The weather that drives the clouds: the first one registered. */
+	UMobWeatherComponent* GetWeather() const;
+
 	const TArray<TWeakObjectPtr<UMobCloudComponent>>& GetClouds() const { return Clouds; }
 
 	/**
@@ -69,6 +84,12 @@ protected:
 	UPROPERTY(Transient)
 	TArray<TWeakObjectPtr<UMobSkyComponent>> Skies;
 
+	UPROPERTY(Transient)
+	TArray<TWeakObjectPtr<UMobDayCycleComponent>> DayCycles;
+
+	UPROPERTY(Transient)
+	TArray<TWeakObjectPtr<UMobWeatherComponent>> Weathers;
+
 	/** Keeps the composite on the camera, and makes it the first time a layer needs it. */
 	void TickComposite(const FVector& View);
 
@@ -93,6 +114,27 @@ protected:
 
 	UPROPERTY(Transient)
 	TObjectPtr<AActor> LensFlareOwner;
+
+	/** Writes the sky's haze into MPC_MobSky and keeps it for the cloud render pass. */
+	void PublishHaze(const UMobSkyComponent* Sky, float ViewZ);
+
+	/** Keeps the two haze proxies on the camera, and makes them the first time the haze is wanted. */
+	void TickHaze(const FVector& View);
+
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> HazeTransmit;
+
+	UPROPERTY(Transient)
+	TObjectPtr<AActor> HazeTransmitOwner;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> HazeInscatter;
+
+	UPROPERTY(Transient)
+	TObjectPtr<AActor> HazeInscatterOwner;
+
+	/** As last published. Zero extinction until a sky publishes, so the clouds march clear air. */
+	FLinearColor HazeVectors[MobSkyParams::HazeVectorCount] = {};
 
 	TSharedPtr<FMobCloudViewExtension, ESPMode::ThreadSafe> Extension;
 	FVector LastView = FVector::ZeroVector;

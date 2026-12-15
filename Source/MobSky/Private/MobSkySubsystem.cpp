@@ -39,6 +39,12 @@ namespace MobSkyDebug
 		TEXT("Shows or hides the sky dome."),
 		ECVF_Cheat);
 
+	static TAutoConsoleVariable<int32> CVarHaze(
+		TEXT("mob.Sky.Haze"),
+		1,
+		TEXT("Shows or hides the haze over the world, whatever the sky says. The clouds keep fading through it."),
+		ECVF_Default);
+
 	static TAutoConsoleVariable<int32> CVarLensFlare(
 		TEXT("mob.Sky.LensFlare"),
 		1,
@@ -51,7 +57,6 @@ namespace
 	const FName AmbientColorName(TEXT("AmbientColor"));
 	const FName KeyDirectionName(TEXT("KeyDirection"));
 	const FName KeyColorName(TEXT("KeyColor"));
-	const FName HazeColorName(TEXT("HazeColor"));
 	const FName FogTimeName(TEXT("FogTime"));
 	const FName FarCloudsAName(TEXT("FarCloudsA"));
 	const FName FarCloudsBName(TEXT("FarCloudsB"));
@@ -65,6 +70,13 @@ namespace
 	// Well inside the dome and well past the near plane. The composite draws without a depth test, so
 	// the radius only has to keep the camera inside it.
 	constexpr float CompositeRadius = 1000000.f;
+
+	/**
+	 * Over the dome and under every other translucency: the haze dims and lights only what is opaque, and
+	 * glass, water and the clouds haze themselves. Transmittance first, then the light added over it.
+	 */
+	constexpr int32 HazeTransmitSortPriority = -900;
+	constexpr int32 HazeInscatterSortPriority = -899;
 
 	/** Over every other translucency, glass and the cloud composite included: the flare is in the lens. */
 	constexpr int32 LensFlareSortPriority = 1000;
@@ -170,6 +182,16 @@ void UMobSkySubsystem::Deinitialize()
 	}
 	LensFlare = nullptr;
 	LensFlareInstance = nullptr;
+	for (TObjectPtr<AActor>* Owner : { &HazeTransmitOwner, &HazeInscatterOwner })
+	{
+		if (*Owner)
+		{
+			(*Owner)->Destroy();
+			*Owner = nullptr;
+		}
+	}
+	HazeTransmit = nullptr;
+	HazeInscatter = nullptr;
 	Clouds.Reset();
 	Skies.Reset();
 	Super::Deinitialize();
@@ -280,9 +302,9 @@ bool UMobSkySubsystem::GatherCloudFrame(FMobCloudFrame& Out, FIntPoint Size) con
 		Out.Ambient = FVector4f(UKismetMaterialLibrary::GetVectorParameterValue(World, Fog, AmbientColorName));
 		Out.Time = UKismetMaterialLibrary::GetScalarParameterValue(World, Fog, FogTimeName);
 	}
-	if (UMaterialParameterCollection* SkyCollection = Settings->ParameterCollection.LoadSynchronous())
+	for (int32 Index = 0; Index < MobSkyParams::HazeVectorCount; ++Index)
 	{
-		Out.Haze = FVector4f(UKismetMaterialLibrary::GetVectorParameterValue(World, SkyCollection, HazeColorName));
+		Out.Haze[Index] = FVector4f(HazeVectors[Index]);
 	}
 
 	if (ColorTarget->SizeX != Size.X || ColorTarget->SizeY != Size.Y)
@@ -368,6 +390,50 @@ void UMobSkySubsystem::UnregisterSky(UMobSkyComponent* Sky)
 	Skies.Remove(Sky);
 }
 
+void UMobSkySubsystem::RegisterDayCycle(UMobDayCycleComponent* DayCycle)
+{
+	DayCycles.AddUnique(DayCycle);
+}
+
+void UMobSkySubsystem::UnregisterDayCycle(UMobDayCycleComponent* DayCycle)
+{
+	DayCycles.Remove(DayCycle);
+}
+
+UMobDayCycleComponent* UMobSkySubsystem::GetDayCycle() const
+{
+	for (const TWeakObjectPtr<UMobDayCycleComponent>& DayCycle : DayCycles)
+	{
+		if (UMobDayCycleComponent* Found = DayCycle.Get())
+		{
+			return Found;
+		}
+	}
+	return nullptr;
+}
+
+void UMobSkySubsystem::RegisterWeather(UMobWeatherComponent* Weather)
+{
+	Weathers.AddUnique(Weather);
+}
+
+void UMobSkySubsystem::UnregisterWeather(UMobWeatherComponent* Weather)
+{
+	Weathers.Remove(Weather);
+}
+
+UMobWeatherComponent* UMobSkySubsystem::GetWeather() const
+{
+	for (const TWeakObjectPtr<UMobWeatherComponent>& Weather : Weathers)
+	{
+		if (UMobWeatherComponent* Found = Weather.Get())
+		{
+			return Found;
+		}
+	}
+	return nullptr;
+}
+
 UMobSkyComponent* UMobSkySubsystem::GetSky() const
 {
 	for (const TWeakObjectPtr<UMobSkyComponent>& Sky : Skies)
@@ -443,18 +509,73 @@ void UMobSkySubsystem::PublishAmbient(const UMobSkyComponent& Sky, float ViewZ) 
 	const float Daylight = FMath::SmoothStep(-0.12f, 0.12f, Key.B);
 	const float Air = Sky.GetAirAmount(ViewZ);
 
-	const FLinearColor Lit = FMath::Lerp(Sky.NightAmbient, Sky.DayAmbient, Daylight);
+	const FMobSkyDrive* Drive = Sky.GetDrive();
+	const FLinearColor Lit = Drive ? Drive->Ambient : FMath::Lerp(Sky.NightAmbient, Sky.DayAmbient, Daylight);
 	const FLinearColor Ambient = FMath::Lerp(Sky.SpaceAmbient, Lit, Air);
 	UKismetMaterialLibrary::SetVectorParameterValue(World, Collection, AmbientColorName,
 		FLinearColor(Ambient.R, Ambient.G, Ambient.B, 1.f));
+}
 
-	// The horizon as the dome draws it, which is what a distant cloud fades into.
-	if (UMaterialParameterCollection* SkyCollection = GetDefault<UMobSkySettings>()->ParameterCollection.LoadSynchronous())
+void UMobSkySubsystem::PublishHaze(const UMobSkyComponent* Sky, float ViewZ)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(MobSkySubsystem::PublishHaze);
+
+	UWorld* World = GetWorld();
+	UMaterialParameterCollection* Collection = GetDefault<UMobSkySettings>()->ParameterCollection.LoadSynchronous();
+	if (!World || !Collection)
 	{
-		const FLinearColor KeyColor = UKismetMaterialLibrary::GetVectorParameterValue(World, Collection, KeyColorName);
-		const FLinearColor Haze = FMath::Lerp(Sky.Night, Sky.Horizon * KeyColor, Daylight);
-		UKismetMaterialLibrary::SetVectorParameterValue(World, SkyCollection, HazeColorName,
-			FLinearColor(Haze.R, Haze.G, Haze.B, Air));
+		return;
+	}
+
+	FLinearColor Next[MobSkyParams::HazeVectorCount] = {};
+	if (Sky)
+	{
+		Sky->PackHaze(ViewZ, Next);
+	}
+
+	for (int32 Index = 0; Index < MobSkyParams::HazeVectorCount; ++Index)
+	{
+		if (!Next[Index].Equals(HazeVectors[Index], 0.f))
+		{
+			HazeVectors[Index] = Next[Index];
+			UKismetMaterialLibrary::SetVectorParameterValue(World, Collection, MobSkyParams::HazeVectors[Index], Next[Index]);
+		}
+	}
+}
+
+void UMobSkySubsystem::TickHaze(const FVector& View)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(MobSkySubsystem::TickHaze);
+
+	UWorld* World = GetWorld();
+	const UMobSkyComponent* Sky = GetSky();
+	const bool bWanted = Sky && Sky->bHaze && Sky->IsVisible() && MobSkyDebug::CVarHaze.GetValueOnGameThread() != 0;
+
+	if (!HazeTransmit && bWanted && World)
+	{
+		const UMobSkySettings* Settings = GetDefault<UMobSkySettings>();
+		UMaterialInterface* Transmit = Settings->HazeTransmitMaterial.LoadSynchronous();
+		UMaterialInterface* Inscatter = Settings->HazeInscatterMaterial.LoadSynchronous();
+		if (!Transmit || !Inscatter)
+		{
+			return;
+		}
+
+		HazeTransmit = SpawnCameraProxy(*World, *Transmit, TEXT("MobHazeTransmit"), HazeTransmitSortPriority, HazeTransmitOwner);
+		HazeInscatter = SpawnCameraProxy(*World, *Inscatter, TEXT("MobHazeInscatter"), HazeInscatterSortPriority, HazeInscatterOwner);
+	}
+
+	for (UStaticMeshComponent* Proxy : { HazeTransmit.Get(), HazeInscatter.Get() })
+	{
+		if (!Proxy)
+		{
+			continue;
+		}
+		Proxy->SetVisibility(bWanted);
+		if (bWanted && !Proxy->GetComponentLocation().Equals(View, 1.f))
+		{
+			Proxy->SetWorldLocation(View);
+		}
 	}
 }
 
@@ -523,6 +644,7 @@ void UMobSkySubsystem::Tick(float DeltaTime)
 	{
 		if (UMobCloudComponent* Cloud = Clouds[Index].Get())
 		{
+			Cloud->AdvanceWind(DeltaTime);
 			Cloud->FitToView(View);
 		}
 		else
@@ -562,6 +684,8 @@ void UMobSkySubsystem::Tick(float DeltaTime)
 
 	PublishFarClouds(View);
 	PublishSun(GetSky());
+	PublishHaze(GetSky(), static_cast<float>(View.Z));
+	TickHaze(View);
 	TickLensFlare(View);
 }
 
@@ -617,8 +741,10 @@ void UMobSkySubsystem::TickLensFlare(const FVector& View)
 		LensFlare->SetWorldLocation(View);
 	}
 
-	const FLinearColor Amounts(Sky->GhostAmount * Sky->FlareIntensity, Sky->HaloAmount * Sky->FlareIntensity,
-		Sky->StarburstAmount * Sky->FlareIntensity, Sky->StarburstLength);
+	// A day cycle fades the flare out as the sun sets, before the key light becomes the moon.
+	const float Intensity = Sky->FlareIntensity * (Sky->GetDrive() ? Sky->GetDrive()->FlareScale : 1.f);
+	const FLinearColor Amounts(Sky->GhostAmount * Intensity, Sky->HaloAmount * Intensity,
+		Sky->StarburstAmount * Intensity, Sky->StarburstLength);
 	SetVectorIfChanged(*LensFlareInstance, FlareAmountsName, Amounts);
 	SetVectorIfChanged(*LensFlareInstance, FlareShapeName, FLinearColor(Sky->FlareSkyDepth, Sky->FlareEdgeMargin, Sky->SunIntensity, 0.f));
 	SetVectorIfChanged(*LensFlareInstance, FlareApertureName, ResolveAperture(*World, *Sky));

@@ -43,7 +43,55 @@ struct FMobSkyAtmosphere
 
 	float3 KeyDir;
 	float3 KeyColor;
+
+	/**
+	 * A day cycle's look, live while Driven is 1. Its colours are final rather than tints for the key light,
+	 * because by night the key light is the moon.
+	 */
+	float Driven;
+	float3 SunDir;
+	float3 SunColor;
+	/** How many times its size the sun's disc grows to on the horizon. */
+	float SunSwell;
+	/** Intensity, height as a share of the sky, focus towards the sun, rays. */
+	float4 Glow;
+	float3 AfterglowColor;
+	float AfterglowAmount;
+	float3 ShadowColor;
+	float ShadowAmount;
+	float3 MoonDir;
+	float MoonCos;
+	float3 MoonColor;
+	float MoonHalo;
+	/** How much of the stars and space shows through the air, 0 to 1. */
+	float SpaceVisibility;
+	/** How the sun's and the moon's discs are drawn: softness, shimmer, bands of air, milky glow. */
+	float4 SunStyle;
+	float4 MoonStyle;
+	float Time;
 };
+
+/** Fills in a look that leaves the dome as authored, for a caller with no day cycle to read. */
+void MobSkyUndriven(inout FMobSkyAtmosphere Atmos)
+{
+	Atmos.Driven = 0.0f;
+	Atmos.SunDir = Atmos.KeyDir;
+	Atmos.SunColor = Atmos.KeyColor;
+	Atmos.SunSwell = 1.0f;
+	Atmos.Glow = float4(0.0f, 0.2f, 2.0f, 0.0f);
+	Atmos.AfterglowColor = 0.0f;
+	Atmos.AfterglowAmount = 0.0f;
+	Atmos.ShadowColor = 0.0f;
+	Atmos.ShadowAmount = 0.0f;
+	Atmos.MoonDir = float3(0.0f, 0.0f, -1.0f);
+	Atmos.MoonCos = 2.0f;
+	Atmos.MoonColor = 0.0f;
+	Atmos.MoonHalo = 0.0f;
+	Atmos.SpaceVisibility = 1.0f;
+	Atmos.SunStyle = 0.0f;
+	Atmos.MoonStyle = 0.0f;
+	Atmos.Time = 0.0f;
+}
 
 /** How far below level the horizon sits, as the sine of the angle. Zero on the ground. */
 float MobSkyHorizonDip(float Altitude, float PlanetRadius)
@@ -111,12 +159,179 @@ float4 MobSkyFarClouds(float3 Dir, float3 CamWorld, FMobSkyAtmosphere Atmos, flo
 }
 
 /**
+ * A stylised disc of a body seen from Dir: how much it covers in x, how far from its centre in radii in y,
+ * and the point on it in zw, x along the horizon and y up.
+ *
+ * Style is softness, shimmer, bands and milk, each 0 to 1. Softness melts the rim into the sky. Shimmer
+ * slides each row of the disc sideways as heat haze does, and bands cut thin strips of air across its
+ * lower half; both only near the horizon, which Low says, and both squash the disc as the air does.
+ */
+float4 MobSkyDisc(float3 Dir, float3 Body, float Radius, float4 Style, float Low, float Time)
+{
+	const float Facing = dot(Dir, Body);
+	if (Facing <= 0.0f || Radius <= 0.0f)
+	{
+		return float4(0.0f, 1e4f, 0.0f, 0.0f);
+	}
+
+	const float3 Right = normalize(cross(Body, float3(0.0f, 0.0f, 1.0f)) + float3(0.0f, 1e-5f, 0.0f));
+	const float3 Up = cross(Right, Body);
+	float2 P = float2(dot(Dir, Right), dot(Dir, Up)) / (Facing * max(tan(Radius), 1e-6f));
+
+	P.y *= lerp(1.0f, 1.25f, Low * max(Style.y, Style.z));
+
+	const float Shimmer = Style.y * Low * (0.6f + 0.4f * saturate(-P.y));
+	P.x += Shimmer * 0.13f * (sin(P.y * 7.0f + Time * 1.9f) + 0.6f * sin(P.y * 15.0f - Time * 3.1f + 1.7f));
+	P.y += Shimmer * 0.05f * sin(P.x * 5.0f + Time * 1.3f);
+
+	const float R = length(P);
+	const float Soft = lerp(0.03f, 0.6f, saturate(Style.x));
+	float Cover = 1.0f - smoothstep(1.0f - Soft, 1.0f + Soft * 0.35f, R);
+
+	const float Strip = smoothstep(0.35f, 0.9f, sin(P.y * 10.0f - Time * 0.4f + sin(P.x * 1.7f + Time * 0.3f) * 0.8f));
+	Cover *= 1.0f - Style.z * Low * Strip * saturate(0.3f - P.y);
+	return float4(Cover, R, P);
+}
+
+/** The milky light round a stylised disc, from its distance from the centre in radii. */
+float MobSkyMilk(float R, float4 Style)
+{
+	return exp(-max(R - 0.9f, 0.0f) * 1.4f) * Style.w;
+}
+
+/** Smooth noise round a circle of Cells cells, 0 to 1, wrapping so it closes on itself. */
+float MobSkyCircleNoise(float Turn, float Cells, float Seed)
+{
+	const float X = Turn * Cells;
+	const float I = floor(X);
+	const float F = X - I;
+	const float A = frac(sin((fmod(I, Cells) + Seed) * 12.9898f) * 43758.5453f);
+	const float B = frac(sin((fmod(I + 1.0f, Cells) + Seed) * 12.9898f) * 43758.5453f);
+	return lerp(A, B, F * F * (3.0f - 2.0f * F));
+}
+
+/**
+ * Shafts of light and shadow fanning out of the sun, 0 to 1 by the angle round it: uneven in width and
+ * strength, as gaps between distant clouds make them, never an even spoke pattern.
+ */
+float MobSkyRays(float Angle, float Time)
+{
+	const float Turn = Angle / 6.2831853f + 0.5f;
+	const float Coarse = MobSkyCircleNoise(frac(Turn + Time * 0.0004f), 11.0f, 3.1f);
+	const float Fine = MobSkyCircleNoise(frac(Turn - Time * 0.0007f), 29.0f, 7.7f);
+	const float Gaps = MobSkyCircleNoise(frac(Turn + Time * 0.0002f), 5.0f, 1.3f);
+	return smoothstep(0.35f, 0.9f, Coarse * 0.6f + Fine * 0.4f) * smoothstep(0.15f, 0.6f, Gaps);
+}
+
+/**
+ * The stylised dome a day cycle drives: a sky whose colours are final, a glow on the horizon under the sun
+ * that climbs and wraps round as far as the look asks, an afterglow over it, the earth's shadow rising
+ * opposite, rays fanning out of the sun, a sun that swells on the horizon, and a moon.
+ */
+float4 MobSkyDrivenColor(float3 Dir, FMobSkyAtmosphere Atmos, float4 FarCloud)
+{
+	const float3 Sun = Atmos.SunDir;
+	const float Daylight = smoothstep(-0.12f, 0.12f, Sun.z);
+
+	const float Dip = MobSkyHorizonDip(Atmos.Altitude, Atmos.PlanetRadius);
+	const float Elevation = (Dir.z - Dip) / max(1.0f - Dip, 1e-3f);
+	const float Up = saturate(Elevation);
+	const float Horizon = pow(1.0f - Up, Atmos.HorizonExponent);
+	float3 Sky = lerp(Atmos.Zenith, Atmos.Horizon, Horizon);
+
+	// 1 looking along the horizon under the sun, 0 looking away from it.
+	const float2 Flat = normalize(Dir.xy + 1e-5f);
+	const float2 SunFlat = normalize(Sun.xy + 1e-5f);
+	const float Facing = dot(Flat, SunFlat) * 0.5f + 0.5f;
+
+	// The earth's shadow: a dusky band low opposite the sun.
+	const float Shadow = exp(-Up / 0.09f) * pow(1.0f - Facing, 2.0f) * Atmos.ShadowAmount;
+	Sky = lerp(Sky, Atmos.ShadowColor, saturate(Shadow));
+
+	float Rays = 1.0f;
+	if (Atmos.Glow.w > 0.0f)
+	{
+		const float3 Side = normalize(cross(Sun, float3(0.0f, 0.0f, 1.0f)) + float3(1e-5f, 0.0f, 0.0f));
+		const float3 Lift = cross(Side, Sun);
+		const float Angle = atan2(dot(Dir, Lift), dot(Dir, Side));
+		const float Near = pow(saturate(dot(Dir, Sun) * 0.5f + 0.5f), 3.0f);
+		Rays = lerp(1.0f, 0.4f + 1.5f * MobSkyRays(Angle, Atmos.Time), Atmos.Glow.w * Near * saturate(Up * 12.0f));
+	}
+
+	const float Height = max(Atmos.Glow.y, 1e-3f);
+	const float Band = exp(-Up / Height);
+	const float3 Glow = Atmos.Sunset * Band * pow(Facing, Atmos.Glow.z) * Atmos.Glow.x * Rays;
+
+	// Wider and higher than the glow, and fading where the glow is strongest so the two read as layers.
+	const float High = exp(-Up / (Height * 2.5f)) * (1.0f - Band * 0.6f);
+	const float3 After = Atmos.AfterglowColor * High * pow(Facing, Atmos.Glow.z * 0.35f) * Atmos.AfterglowAmount * Rays;
+	Sky += Glow + After;
+
+	const float AirHere = Atmos.Air * lerp(1.0f, 0.25f + 0.75f * Horizon, 1.0f - Atmos.Air);
+	float3 Color = Sky * AirHere;
+
+	// The sun swells and its halo spreads as it nears the horizon.
+	const float Low = 1.0f - saturate(abs(Sun.z) * 5.0f);
+	const float Swell = lerp(1.0f, Atmos.SunSwell, Low);
+	const float SunCos = cos(acos(saturate(Atmos.SunCos)) * Swell);
+	const float CosSun = dot(Dir, Sun);
+	const float4 SunDisc = MobSkyDisc(Dir, Sun, acos(saturate(Atmos.SunCos)) * Swell, Atmos.SunStyle, Low, Atmos.Time);
+	const float Disc = SunDisc.x;
+	const float Halo = pow(saturate(CosSun), Atmos.HaloExponent / (Swell * Swell)) * Atmos.HaloIntensity * (0.2f + 0.8f * Atmos.Air);
+	Color += Atmos.SunColor * Halo * (1.0f + Low * Atmos.Glow.x);
+
+	// High, the disc burns white. Low, it is a disc of its own colour laid over the sky rather than added to
+	// it, a little brighter than the sky round it, so exposure and the tonemapper leave it coloured instead
+	// of bleaching it white. Milk whitens its middle and spills a soft glow past it.
+	const float3 SunHue = Atmos.SunColor / max(max(Atmos.SunColor.r, Atmos.SunColor.g), max(Atmos.SunColor.b, 1e-3f));
+	const float Around = dot(Color, float3(0.3f, 0.59f, 0.11f));
+	const float Setting = 1.0f - smoothstep(0.07f, 0.3f, abs(Sun.z));
+	const float3 LowColor = lerp(SunHue, lerp(SunHue, 1.0f, 0.2f), Atmos.SunStyle.w * saturate(1.0f - SunDisc.y * SunDisc.y))
+		* max(Around * 2.2f / max(dot(SunHue, float3(0.3f, 0.59f, 0.11f)), 0.1f), 0.4f);
+	const float3 DiscColor = lerp(Atmos.SunColor * Atmos.SunIntensity, LowColor, Setting);
+	Color += lerp(SunHue, 1.0f, 0.3f) * MobSkyMilk(SunDisc.y, Atmos.SunStyle) * lerp(Atmos.SunIntensity * 0.05f, Around * 0.5f, Setting)
+		* (1.0f - Disc);
+	Color = lerp(Color, DiscColor, Disc * (1.0f - 0.15f * Atmos.SunStyle.w));
+
+	// The moon: a mottled disc in the same style, and a soft ring of light round it.
+	const float CosMoon = dot(Dir, Atmos.MoonDir);
+	const float MoonLow = 1.0f - saturate(abs(Atmos.MoonDir.z) * 5.0f);
+	const float4 MoonShape = MobSkyDisc(Dir, Atmos.MoonDir, acos(min(Atmos.MoonCos, 1.0f)), Atmos.MoonStyle, MoonLow, Atmos.Time);
+	const float MoonDisc = Atmos.MoonCos > 1.0f ? 0.0f : MoonShape.x;
+	const float Maria = sin(MoonShape.z * 3.1f + 1.3f) * sin(MoonShape.w * 2.7f - 0.4f) + 0.5f * sin(MoonShape.z * 6.3f - MoonShape.w * 4.9f);
+	const float MoonHalo = pow(saturate(CosMoon), 900.0f) * Atmos.MoonHalo;
+	const float MoonMilk = Atmos.MoonCos > 1.0f ? 0.0f : MobSkyMilk(MoonShape.y, Atmos.MoonStyle);
+	Color += Atmos.MoonColor * (MoonDisc * (0.8f + 0.2f * Maria) + MoonHalo * 0.15f + MoonMilk * 0.12f * (1.0f - MoonDisc));
+
+	const float Above = 1.0f - Atmos.Air;
+	const float Limb = exp(-abs(Dir.z - Dip) / max(Atmos.LimbWidth, 1e-4f)) * Above * Atmos.LimbIntensity;
+	Color += Atmos.Horizon * Limb;
+
+	const float Transmittance = lerp(Atmos.SpaceVisibility, 1.0f, 1.0f - Atmos.Air) * (1.0f - MoonDisc);
+
+	if (Dir.z < Dip)
+	{
+		const float Rim = pow(1.0f - saturate((Dip - Dir.z) * 6.0f), 4.0f);
+		const float3 Surface = Atmos.Ground * (1.0f - FarCloud.a) + FarCloud.rgb;
+		const float Haze = saturate(Rim * 0.6f + Atmos.Air * 0.85f);
+		return float4(lerp(Surface, Atmos.Horizon + Glow * 0.5f, Haze), 0.0f);
+	}
+
+	return float4(Color, Transmittance);
+}
+
+/**
  * The air, lit, and how much of what is behind it still shows through.
  *
  * Returns the colour in rgb and the transmittance to space in a.
  */
 float4 MobSkyAtmosphereColor(float3 Dir, FMobSkyAtmosphere Atmos, float4 FarCloud)
 {
+	if (Atmos.Driven > 0.5f)
+	{
+		return MobSkyDrivenColor(Dir, Atmos, FarCloud);
+	}
+
 	const float SunUp = Atmos.KeyDir.z;
 	const float Daylight = smoothstep(-0.12f, 0.12f, SunUp);
 
@@ -141,9 +356,11 @@ float4 MobSkyAtmosphereColor(float3 Dir, FMobSkyAtmosphere Atmos, float4 FarClou
 	float3 Color = Lit * AirHere;
 
 	const float CosSun = dot(Dir, Atmos.KeyDir);
-	const float Disc = smoothstep(Atmos.SunCos - 2e-5f, Atmos.SunCos + 2e-5f, CosSun);
+	const float SunLow = 1.0f - saturate(abs(Atmos.KeyDir.z) * 5.0f);
+	const float4 SunDisc = MobSkyDisc(Dir, Atmos.KeyDir, Atmos.SunCos > 1.0f ? 0.0f : acos(Atmos.SunCos), Atmos.SunStyle, SunLow, Atmos.Time);
 	const float Halo = pow(saturate(CosSun), Atmos.HaloExponent) * Atmos.HaloIntensity * (0.2f + 0.8f * Atmos.Air);
-	Color += Atmos.KeyColor * (Disc * Atmos.SunIntensity + Halo);
+	const float Milk = MobSkyMilk(SunDisc.y, Atmos.SunStyle) * 0.05f * (1.0f - SunDisc.x);
+	Color += Atmos.KeyColor * (SunDisc.x * Atmos.SunIntensity + Halo + Milk * Atmos.SunIntensity);
 
 	// Seen from above the air, the atmosphere is a thin band on the planet's rim.
 	const float Above = 1.0f - Atmos.Air;

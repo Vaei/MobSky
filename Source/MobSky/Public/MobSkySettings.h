@@ -76,6 +76,14 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category="Sky")
 	TSoftObjectPtr<UMaterialInterface> LensFlareMaterial;
 
+	/** Dims the world by the air in front of it, per channel. Drawn on a proxy round the camera before translucency. */
+	UPROPERTY(EditAnywhere, Config, Category="Haze")
+	TSoftObjectPtr<UMaterialInterface> HazeTransmitMaterial;
+
+	/** Adds the light the air scatters towards the camera, over the dimmed world. */
+	UPROPERTY(EditAnywhere, Config, Category="Haze")
+	TSoftObjectPtr<UMaterialInterface> HazeInscatterMaterial;
+
 	/** The inside-out sphere the clouds and the dome rasterise. MobLights' fog proxy. */
 	UPROPERTY(EditAnywhere, Config, Category="Proxy")
 	TSoftObjectPtr<UStaticMesh> ProxyMesh;

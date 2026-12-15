@@ -13,12 +13,14 @@
 #pragma once
 
 #include "/MobLights/Public/MobFog.ush"
+#include "/MobSky/Public/MobHaze.ush"
 
 // Below this the ray has been swallowed and the rest of the march cannot change the pixel.
 #define MOB_CLOUD_MIN_TRANSMITTANCE 0.01f
 
-// How many taps the look towards the sun takes. A compile time constant so the loop unrolls.
-#define MOB_CLOUD_SHADOW_TAPS 4
+// How many taps the look towards the sun takes. A compile time constant so the loop unrolls. Five doubling
+// taps reach the full shadow distance, which is what lets one tower shade the next.
+#define MOB_CLOUD_SHADOW_TAPS 5
 
 // Texels across one tile of the shape noise, for the mip choice only.
 #define MOB_CLOUD_SHAPE_TEXELS 128.0f
@@ -98,15 +100,14 @@ struct FMobCloud
 	/** How much of a volume's radius its density fades out across. */
 	float EdgeFade;
 
-	/** World units of air at full density over which a cloud has faded halfway into the horizon. */
-	float HazeDistance;
-
 	/** How much the thin edges of a cloud darken seen away from the sun. */
 	float Powder;
 
-	/** The horizon's colour, and how much air there is to haze through. */
-	float3 HazeColor;
-	float Air;
+	/** How heavy the weather is, 0 to 1: rain cloud is darker underneath and lets less light through. */
+	float Gloom;
+
+	/** The air between the camera and the cloud. */
+	FMobHaze Haze;
 
 	/** How much sky one pixel covers, in radians, which with the distance along a ray is how big a pixel is there. */
 	float PixelAngle;
@@ -191,7 +192,9 @@ float3 MobCloudWeather(float2 WorldXY, float Footprint, FMobCloud Cloud, Texture
 	// Coverage slides the threshold the cells are cut at, and the band is wide enough that a cell's
 	// core always reaches full weather.
 	const float Threshold = 1.0f - Coverage;
-	const float Cover = smoothstep(Threshold - 0.15f, Threshold + 0.25f, Near.r * Region);
+	// A wide band, so weather climbs gradually from a cell's edge to its core: the cloud's height follows it
+	// and the cell comes out a dome rather than a box with a flat top and straight sides.
+	const float Cover = smoothstep(Threshold - 0.2f, Threshold + 0.45f, Near.r * Region);
 
 	// Once a pixel spans several cells a threshold only aliases; what it should show is the share of
 	// them that are cloud, which is the coverage itself.
@@ -252,7 +255,7 @@ float MobCloudDensityRise(float3 World, float3 Local, float Footprint, FMobCloud
 		// at a cell's edge stops short of its core, which rounds the cell into a dome.
 		const float Grow = saturate(Here.y * 1.3f);
 		const float Tallest = lerp(lerp(lerp(0.25f, 0.55f, Grow), lerp(0.12f, 0.25f, Grow), Sheet),
-			lerp(0.65f, 1.0f, Grow), Towering) * lerp(0.45f, 1.0f, Weather);
+			lerp(0.65f, 1.0f, Grow), Towering) * lerp(0.2f, 1.0f, sqrt(Weather));
 		const float Rise = H / Tallest;
 		OutRise = saturate(Rise);
 
@@ -267,7 +270,7 @@ float MobCloudDensityRise(float3 World, float3 Local, float Footprint, FMobCloud
 		Profile = Bottom * Top * Top;
 
 		// Sheets billow flat; towers boil up in rounder heads.
-		Squash = lerp(lerp(1.0f, 2.2f, Sheet), 0.85f, Towering);
+		Squash = lerp(lerp(1.0f, 1.6f, Sheet), 0.85f, Towering);
 	}
 
 	if (Profile <= 0.0f || Weather <= 0.0f)
@@ -284,8 +287,10 @@ float MobCloudDensityRise(float3 World, float3 Local, float Footprint, FMobCloud
 	const float Fbm = Shape.g * 0.625f + Shape.b * 0.25f + Shape.a * 0.125f;
 	const float Base = saturate(MobCloudRemap(Shape.r, Fbm - 1.0f, 1.0f, 0.0f, 1.0f));
 
-	// Coverage carves the shape rather than scaling it, so the cloud keeps its form and loses its edge.
-	float D = saturate(MobCloudRemap(Base * Profile, 1.0f - Weather, 1.0f, 0.0f, 1.0f)) * Weather;
+	// Coverage carves the shape rather than scaling it, so the cloud keeps its form and loses its edge. Even
+	// at a cell's core the noise carves away its lower part: the shape noise rarely falls far, and a cut any
+	// shallower leaves the core solid, its outline taken from the 2D weather map and extruded straight up.
+	float D = saturate(MobCloudRemap(Base * Profile, 1.0f - Weather * 0.55f, 1.0f, 0.0f, 1.0f)) * Weather;
 
 	// Detail fades out as a pixel grows past a couple of its texels, rather than aliasing.
 	const float DetailTexel = Cloud.DetailScale / MOB_CLOUD_DETAIL_TEXELS;
@@ -315,7 +320,7 @@ float MobCloudDensityAt(float3 World, float3 Local, float Footprint, FMobCloud C
 		ShapeTex, ShapeSampler, DetailTex, DetailSampler, WeatherTex, WeatherSampler, Rise);
 }
 
-/** How much of the key light survives the trip in, from a point, without the detail noise. */
+/** The optical depth towards the key light from a point, without the detail noise. */
 float MobCloudShadow(float3 World, float3 Local, float3 LocalStep, FMobCloud Cloud,
 	Texture3D ShapeTex, SamplerState ShapeSampler,
 	Texture3D DetailTex, SamplerState DetailSampler,
@@ -326,7 +331,7 @@ float MobCloudShadow(float3 World, float3 Local, float3 LocalStep, FMobCloud Clo
 
 	// Doubling steps: the near ones resolve the cloud's own edge, the far ones catch the tower
 	// standing between the point and the sun.
-	float Step = Cloud.ShadowDistance / 15.0f;
+	float Step = Cloud.ShadowDistance / 31.0f;
 
 	UNROLL
 	for (int Tap = 0; Tap < MOB_CLOUD_SHADOW_TAPS; ++Tap)
@@ -340,11 +345,23 @@ float MobCloudShadow(float3 World, float3 Local, float3 LocalStep, FMobCloud Clo
 		Step *= 2.0f;
 	}
 
-	const float Optical = Depth * Cloud.Density;
+	return Depth * Cloud.Density;
+}
 
-	// A second, softer octave stands in for light that scattered more than once. Without it the
-	// shadowed side of a cumulus goes black, which real ones never do.
-	return max(exp2(-Optical), 0.25f * exp2(-0.25f * Optical));
+/**
+ * Light reaching a point through Optical depth of cloud, scattered towards the eye, with the light
+ * that scattered more than once counted as softer, wider octaves (Wrenninge's approximation): each one
+ * carries half the energy, sees half the optical depth and a phase half as peaked. Without them the
+ * shadowed side of a cumulus goes black, which real ones never do; with too much of them a cloud has
+ * no dark side at all. Phases holds the three octaves' phase values for this ray.
+ */
+float MobCloudOctaves(float Optical, float3 Phases, float Gloom)
+{
+	// Heavy cloud scatters its light about much more before it gets out, so less of it comes through.
+	const float Spread = lerp(0.5f, 0.35f, Gloom);
+	return Phases.x * exp2(-Optical)
+		+ Spread * Phases.y * exp2(-Optical * 0.5f)
+		+ Spread * Spread * Phases.z * exp2(-Optical * 0.25f);
 }
 
 /** Where A t^2 + B t + C is negative, for A >= 0: a single interval, which may be unbounded or empty. */
@@ -446,6 +463,9 @@ float MobCloudDither(float2 Pixel)
  * have much of anyway. There is no temporal filter behind this renderer to average a dither out, and
  * without this the offsets read as grain. Fine derivatives are a D3D guarantee only; elsewhere the
  * pixel keeps its own value.
+ *
+ * Pixel is relative to the render target, not the view: the hardware groups quads on the target's
+ * grid, and an odd view rect origin would otherwise flip both signs.
  */
 float4 MobCloudQuadAverage(float4 Value, float2 Pixel)
 {
@@ -459,6 +479,26 @@ float4 MobCloudQuadAverage(float4 Value, float2 Pixel)
 #else
 	return Value;
 #endif
+}
+
+/**
+ * The cloud pass's front and back depths at a viewport UV, in world units. The furthest of the four
+ * texels a bilinear tap would blend: blending with clear sky's zero pulls a cloud's edge towards the
+ * camera and over the foreground.
+ */
+float2 MobCloudCompositeDepths(Texture2D DepthTex, float2 ViewportUV, float Scale)
+{
+	float2 Size;
+	DepthTex.GetDimensions(Size.x, Size.y);
+	const int2 Base = int2(floor(ViewportUV * Size - 0.5f));
+	const int2 Last = int2(Size) - 1;
+	float2 Depths = 0.0f;
+	UNROLL
+	for (int Tap = 0; Tap < 4; ++Tap)
+	{
+		Depths = max(Depths, DepthTex.Load(int3(clamp(Base + int2(Tap & 1, Tap >> 1), int2(0, 0), Last), 0)).rg);
+	}
+	return Depths * Scale;
 }
 
 /**
@@ -528,12 +568,25 @@ float4 MobCloudMarch(float3 PixelCamRel, float3 SurfaceCamRel, float3 CentreCamR
 		return 0.0f;
 	}
 
-	// The angle between the ray and the key does not change along a straight ray, so the phase is
-	// exact evaluated once here.
+	// The angle between the ray and the key does not change along a straight ray, so the phase of each
+	// scattering octave is exact evaluated once here.
 	const float CosTheta = dot(Dir, Cloud.KeyDir);
-	const float Phase = lerp(MobFogPhase(CosTheta, Cloud.PhaseForward),
-		MobFogPhase(CosTheta, Cloud.PhaseBack), Cloud.PhaseBlend);
-	const float3 Sun = Cloud.KeyColor * Phase;
+	float3 Phases;
+	UNROLL
+	for (int Octave = 0; Octave < 3; ++Octave)
+	{
+		const float Peak = Octave == 0 ? 1.0f : (Octave == 1 ? 0.5f : 0.25f);
+		Phases[Octave] = lerp(MobFogPhase(CosTheta, Cloud.PhaseForward * Peak),
+			MobFogPhase(CosTheta, Cloud.PhaseBack * Peak), Cloud.PhaseBlend);
+	}
+	// Sunlit cloud is the brightest thing in the sky after the sun, a good deal brighter than the blue
+	// round it; the ambient only fills the shade, so the sun is weighted well above it.
+	const float3 Sun = Cloud.KeyColor * 1.6f;
+
+	// The sky above lights a cloud's top and the ground below, dimmer, its underside. Heavy weather
+	// darkens the underside further: there is a lot more cloud above it.
+	const float3 SkyAmbient = Cloud.Ambient * 0.7f;
+	const float3 GroundAmbient = Cloud.Ambient * Cloud.AmbientBottom * lerp(1.0f, 0.35f, Cloud.Gloom);
 
 	// Thin edges only darken seen away from the sun; looking towards it they are the silver lining.
 	const float PowderView = saturate(CosTheta * 0.5f + 0.5f);
@@ -613,18 +666,25 @@ float4 MobCloudMarch(float3 PixelCamRel, float3 SurfaceCamRel, float3 CentreCamR
 		{
 			EmptyRun = 0;
 
-			float Lit = 1.0f;
+			float Optical = 0.0f;
 			if (Cloud.UseShadow > 0.5f)
 			{
-				Lit = MobCloudShadow(World, Local, LocalKey, Cloud,
+				Optical = MobCloudShadow(World, Local, LocalKey, Cloud,
 					ShapeTex, ShapeSampler, DetailTex, DetailSampler, WeatherTex, WeatherSampler);
 			}
+			// Weather that is heavy dims the light reaching in, as the deck over the cloud would.
+			Optical += Cloud.Gloom * 2.0f;
 
+			// Beer-powder: the thin edge of a cloud seen away from the sun has had no depth to build up
+			// its scattered light, so it reads darker than the cloud behind it.
 			const float Powder = lerp(1.0f - Cloud.Powder * exp2(-D * 6.0f), 1.0f, PowderView);
 
-			// By the height up its own cloud, so a short cloud's top is lit as a top and not as the deck's underside.
-			const float3 Ambient = Cloud.Ambient * lerp(Cloud.AmbientBottom, 1.0f, Rise * Rise);
-			const float3 Source = (Sun * Lit * Powder + Ambient) * Cloud.ScatterColor + Cloud.EmissiveColor;
+			// By the height up its own cloud, so a short cloud's top is lit as a top and not as the deck's
+			// underside, and the bottom of a tall one sits in its own shadow.
+			const float Up = saturate(Rise);
+			const float3 Ambient = lerp(GroundAmbient, SkyAmbient, Up * Up * (3.0f - 2.0f * Up));
+			const float3 Source = (Sun * MobCloudOctaves(Optical, Phases, Cloud.Gloom) * Powder + Ambient)
+				* Cloud.ScatterColor + Cloud.EmissiveColor;
 
 			const float StepTransmittance = exp2(-Sigma * StepLength);
 			const float Absorbed = Transmittance * (1.0f - StepTransmittance);
@@ -663,8 +723,10 @@ float4 MobCloudMarch(float3 PixelCamRel, float3 SurfaceCamRel, float3 CentreCamR
 
 	// Distant cloud sits behind air too, and fades into the horizon's colour as it would.
 	const float Distance = Weight > 0.0f ? WeightedDistance / Weight : 0.0f;
-	const float Haze = 1.0f - exp2(-Distance * Cloud.Air / max(Cloud.HazeDistance, 1.0f));
-	Inscatter = lerp(Inscatter, Cloud.HazeColor * Coverage, Haze);
+	float3 HazeTransmittance;
+	float3 HazeInscatter;
+	MobHazeAlong(Cloud.Haze, Dir * Distance, HazeTransmittance, HazeInscatter);
+	Inscatter = Inscatter * HazeTransmittance + HazeInscatter * Coverage;
 
 	OutDepths = Front < 0.0f ? 0.0f : float2(Front, max(Back, Front + 1.0f));
 	return float4(Inscatter, Coverage);

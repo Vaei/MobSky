@@ -68,6 +68,25 @@ namespace MobSkyParams
 	MOBSKY_API extern const FName DistantA;
 	MOBSKY_API extern const FName SpaceCube;
 
+	/**
+	 * What a day cycle drives on the dome: the sun's direction with 1 in w while driven; its colour and swell;
+	 * the glow's intensity, height, focus and rays; the afterglow and the earth's shadow, each a colour and an
+	 * amount; the moon's direction and the cosine of its radius; its colour and halo.
+	 */
+	MOBSKY_API extern const FName DaySun;
+	MOBSKY_API extern const FName DaySunColor;
+	MOBSKY_API extern const FName DayGlow;
+	MOBSKY_API extern const FName DayAfterglow;
+	MOBSKY_API extern const FName DayShadow;
+	MOBSKY_API extern const FName DayMoon;
+	MOBSKY_API extern const FName DayMoonColor;
+	/** How much of space shows through the air, in x. */
+	MOBSKY_API extern const FName DayNight;
+
+	/** Softness, shimmer, bands and milk of the sun's and the moon's discs. */
+	MOBSKY_API extern const FName SunStyle;
+	MOBSKY_API extern const FName MoonStyle;
+
 	/** M_MobSkyPanorama: the captured dome, the cubemap reflected in its place, its brightness, and how far it takes over. */
 	MOBSKY_API extern const FName PanoramaSky;
 	MOBSKY_API extern const FName PanoramaCubemap;
@@ -76,6 +95,13 @@ namespace MobSkyParams
 
 	/** A nebula slot's parameter: Nebula0Placement, Nebula1ColorA and so on. */
 	MOBSKY_API FName Nebula(int32 Index, const TCHAR* Field);
+
+	/**
+	 * MPC_MobSky's haze vectors, in the order UMobSkyComponent::PackHaze fills them and MobHazeUnpack reads
+	 * them: HazeRayleigh, HazeMie, HazeShape, HazeGround, HazeSkyA to HazeSkyD.
+	 */
+	static constexpr int32 HazeVectorCount = 8;
+	MOBSKY_API extern const FName HazeVectors[HazeVectorCount];
 
 	static constexpr int32 MaxNebulae = 2;
 }

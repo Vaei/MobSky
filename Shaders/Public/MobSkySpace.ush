@@ -282,16 +282,23 @@ struct FMobSkyNebula
 
 	/** Brightness, dust, noise scale and a seed. */
 	float4 Params;
+
+	/** How far away it is, in world units, which is how much it shifts as the camera moves. 0 is infinitely far. */
+	float Distance;
 };
 
 /**
  * One nebula, marched through its own sphere of noise.
  *
+ * The sphere sits Distance away, so the march starts from the camera's own position: its near side and far
+ * side shift against each other and against the stars as the camera moves, and it reads as a body of gas
+ * with depth rather than a picture on the sky. Eye is the camera's world position.
+ *
  * Returns emitted light in rgb and the transmittance of its dust in a. Most of the sky is outside
  * every nebula and leaves after one dot product.
  */
 float4 MobSkyNebula(float3 Dir, FMobSkyNebula Nebula, float Jitter,
-	Texture3D NoiseTex, SamplerState NoiseSampler)
+	Texture3D NoiseTex, SamplerState NoiseSampler, float3 Eye)
 {
 	const float3 Centre = normalize(Nebula.Placement.xyz);
 	const float Brightness = Nebula.Params.x;
@@ -304,16 +311,26 @@ float4 MobSkyNebula(float3 Dir, FMobSkyNebula Nebula, float Jitter,
 	const float3 Right = normalize(cross(Up, Centre));
 	const float3 Down = cross(Centre, Right);
 
-	const float2 P = float2(dot(Dir, Right), dot(Dir, Down)) / max(sin(Nebula.Placement.w), 1e-3f);
-	const float Across = dot(P, P);
-	if (Across >= 1.0f)
+	// In units of the nebula's radius, with the camera Eye from where the sky was authored.
+	const float Far = Nebula.Distance > 0.0f ? Nebula.Distance : 1.0e9f;
+	const float Radius = Far * tan(Nebula.Placement.w);
+	const float3 Seen = Nebula.Distance > 0.0f ? Eye : float3(0.0f, 0.0f, 0.0f);
+	const float3 Origin = Seen / Radius - Centre * (Far / Radius);
+	const float B = dot(Dir, Origin);
+	const float Disc = B * B - (dot(Origin, Origin) - 1.0f);
+	if (Disc <= 0.0f)
+	{
+		return float4(0.0f, 0.0f, 0.0f, 1.0f);
+	}
+	const float T0 = max(-B - sqrt(Disc), 0.0f);
+	const float T1 = -B + sqrt(Disc);
+	if (T1 <= T0)
 	{
 		return float4(0.0f, 0.0f, 0.0f, 1.0f);
 	}
 
-	const float Depth = sqrt(1.0f - Across);
 	const int Steps = 12;
-	const float Dt = 2.0f * Depth / (float)Steps;
+	const float Dt = (T1 - T0) / (float)Steps;
 	const float3 Offset = float3(Nebula.Params.w * 0.37f, Nebula.Params.w * 0.71f, Nebula.Params.w * 0.13f);
 
 	float Transmittance = 1.0f;
@@ -322,8 +339,8 @@ float4 MobSkyNebula(float3 Dir, FMobSkyNebula Nebula, float Jitter,
 	LOOP
 	for (int I = 0; I < Steps; ++I)
 	{
-		const float Z = -Depth + ((float)I + Jitter) * Dt;
-		const float3 Q = float3(P, Z);
+		const float3 V = Origin + Dir * (T0 + ((float)I + Jitter) * Dt);
+		const float3 Q = float3(dot(V, Right), dot(V, Down), dot(V, Centre));
 
 		// Folded through the noise twice, which turns blobs into filaments.
 		const float4 N = NoiseTex.SampleLevel(NoiseSampler, Q * Nebula.Params.z + Offset, 0.0f);

@@ -3,6 +3,9 @@
 #include "MobSkyActors.h"
 
 #include "MobCloudComponent.h"
+#include "MobDayCycleComponent.h"
+#include "MobWeatherComponent.h"
+#include "Components/PostProcessComponent.h"
 #include "MobSkyComponent.h"
 
 AMobSky::AMobSky()
@@ -11,6 +14,38 @@ AMobSky::AMobSky()
 
 	Sky = CreateDefaultSubobject<UMobSkyComponent>(TEXT("Sky"));
 	RootComponent = Sky;
+}
+
+AMobDayCycle::AMobDayCycle()
+{
+	PrimaryActorTick.bCanEverTick = false;
+
+	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+
+	Exposure = CreateDefaultSubobject<UPostProcessComponent>(TEXT("Exposure"));
+	Exposure->SetupAttachment(RootComponent);
+	Exposure->bUnbound = true;
+	Exposure->Priority = 10.f;
+
+	DayCycle = CreateDefaultSubobject<UMobDayCycleComponent>(TEXT("DayCycle"));
+
+#if WITH_EDITORONLY_DATA
+	// The clock runs wherever the player is, so World Partition must never stream it out.
+	bIsSpatiallyLoaded = false;
+#endif
+}
+
+AMobWeather::AMobWeather()
+{
+	PrimaryActorTick.bCanEverTick = false;
+
+	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+	Weather = CreateDefaultSubobject<UMobWeatherComponent>(TEXT("Weather"));
+
+#if WITH_EDITORONLY_DATA
+	// The weather is everywhere the player is, so World Partition must never stream it out.
+	bIsSpatiallyLoaded = false;
+#endif
 }
 
 AMobCloud::AMobCloud()

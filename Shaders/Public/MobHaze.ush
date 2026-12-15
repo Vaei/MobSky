@@ -1,0 +1,155 @@
+// Copyright (c) Jared Taylor
+
+// Aerial perspective: the air between the camera and a surface, which dims the surface and puts the
+// sky's own light in its place.
+//
+// Two media thin exponentially with height: clean air (Rayleigh), which scatters blue far more than
+// red, so distance turns blue; and haze (Mie), which scatters every colour alike and throws most of it
+// forward, so distance turns pale and glows round the sun. Their optical depth along a straight ray
+// has a closed form, so nothing is marched.
+//
+// The light the air sends towards the camera is the dome's own colour in that direction. A surface far
+// enough away becomes the sky behind it, and the horizon has no seam.
+//
+// The parameters arrive as the eight HAZE vectors of MPC_MobSky, packed by UMobSkyComponent::PackHaze.
+// A translucent material (water, glass) hazes itself with MobHazeUnpack and MobHazeApply, because the
+// haze composite draws before translucency.
+
+#pragma once
+
+#include "/MobSky/Public/MobSky.ush"
+
+struct FMobHaze
+{
+	/** Extinction per world unit at the ground: clean air per channel, and haze. */
+	float3 Rayleigh;
+	float Mie;
+
+	/** Heights over which each thins by a factor of e. */
+	float RayleighHeight;
+	float MieHeight;
+
+	/** How much of what haze stops it scatters rather than absorbs, per channel. */
+	float3 MieAlbedo;
+
+	/** Henyey-Greenstein asymmetry of the haze, and how bright its glow round the sun is. */
+	float Anisotropy;
+	float SunScatter;
+
+	/** Scene depth past which a pixel is the dome, which already carries its air. */
+	float SkyDepth;
+
+	/** The dome, for the light the air scatters. Altitude is the camera's height above the ground. */
+	FMobSkyAtmosphere Atmos;
+};
+
+FMobHaze MobHazeUnpack(float4 RayleighV, float4 MieV, float4 ShapeV, float4 GroundV,
+	float4 SkyA, float4 SkyB, float4 SkyC, float4 SkyD, float3 KeyDir, float3 KeyColor, float CamZ)
+{
+	FMobHaze Haze;
+	Haze.Rayleigh = RayleighV.rgb;
+	Haze.RayleighHeight = max(RayleighV.a, 1.0f);
+	Haze.MieAlbedo = MieV.rgb;
+	Haze.Mie = MieV.a;
+	Haze.MieHeight = max(ShapeV.x, 1.0f);
+	Haze.Anisotropy = ShapeV.y;
+	Haze.SunScatter = ShapeV.z;
+	Haze.SkyDepth = ShapeV.w;
+
+	Haze.Atmos.Zenith = SkyA.rgb;
+	Haze.Atmos.HorizonExponent = SkyA.a;
+	Haze.Atmos.Horizon = SkyB.rgb;
+	Haze.Atmos.HaloExponent = SkyB.a;
+	Haze.Atmos.Sunset = SkyC.rgb;
+	Haze.Atmos.HaloIntensity = SkyC.a;
+	Haze.Atmos.Night = SkyD.rgb;
+	Haze.Atmos.Air = SkyD.a;
+	Haze.Atmos.Ground = 0.0f;
+
+	// No sun disc and no limb: the disc is not scattered light, and the limb is only seen from above the air.
+	Haze.Atmos.SunCos = 2.0f;
+	Haze.Atmos.SunIntensity = 0.0f;
+	Haze.Atmos.LimbWidth = 1.0f;
+	Haze.Atmos.LimbIntensity = 0.0f;
+
+	Haze.Atmos.Altitude = CamZ - GroundV.x;
+	Haze.Atmos.PlanetRadius = GroundV.y;
+	Haze.Atmos.KeyDir = normalize(KeyDir + float3(0.0f, 0.0f, 1e-5f));
+	Haze.Atmos.KeyColor = KeyColor;
+
+	// A day cycle's sky, as far as the haze needs it: final colours and the glow towards the key light.
+	MobSkyUndriven(Haze.Atmos);
+	Haze.Atmos.Driven = GroundV.z > 0.0f ? 1.0f : 0.0f;
+	Haze.Atmos.Glow = float4(GroundV.w, 0.2f, max(GroundV.z, 0.1f), 0.0f);
+	Haze.Atmos.SunColor = 0.0f;
+	return Haze;
+}
+
+/**
+ * Optical depth per unit of ground extinction along a straight ray Distance long, from height H0 to H1,
+ * through a medium that thins by e every ScaleHeight.
+ */
+float MobHazeDepth(float Distance, float H0, float H1, float ScaleHeight)
+{
+	// Below the ground the density stops climbing, so a pit or a seabed does not fill solid.
+	const float A = max(H0 / ScaleHeight, -2.0f);
+	const float B = max(H1 / ScaleHeight, -2.0f);
+	const float Rise = B - A;
+
+	// A level ray meets the same density all along, where the closed form is zero over zero.
+	return abs(Rise) < 1e-3f
+		? Distance * exp(-0.5f * (A + B))
+		: Distance * (exp(-A) - exp(-B)) / Rise;
+}
+
+/** Henyey-Greenstein, scaled so that scattering evenly in every direction is 1. */
+float MobHazePhase(float CosTheta, float G)
+{
+	const float G2 = G * G;
+	return (1.0f - G2) / pow(max(1.0f + G2 - 2.0f * G * CosTheta, 1e-4f), 1.5f);
+}
+
+/** The dome's colour in a direction, read at the horizon actually seen for a direction below it. */
+float3 MobHazeSkyLight(FMobHaze Haze, float3 Dir)
+{
+	const float Dip = MobSkyHorizonDip(Haze.Atmos.Altitude, Haze.Atmos.PlanetRadius);
+	const float Z = max(Dir.z, Dip + 1e-3f);
+	const float3 Above = float3(normalize(Dir.xy + 1e-5f) * sqrt(saturate(1.0f - Z * Z)), Z);
+	return MobSkyAtmosphereColor(Above, Haze.Atmos, 0.0f).rgb;
+}
+
+/**
+ * The air between the camera and a point CamRel from it: how much of the point still shows, per
+ * channel, and the light the air adds in its place.
+ */
+void MobHazeAlong(FMobHaze Haze, float3 CamRel, out float3 Transmittance, out float3 Inscatter)
+{
+	const float Distance = length(CamRel);
+	const float H0 = Haze.Atmos.Altitude;
+	const float H1 = H0 + CamRel.z;
+
+	const float3 TauRayleigh = Haze.Rayleigh * MobHazeDepth(Distance, H0, H1, Haze.RayleighHeight);
+	const float TauMie = Haze.Mie * MobHazeDepth(Distance, H0, H1, Haze.MieHeight);
+	const float3 Tau = TauRayleigh + TauMie;
+	Transmittance = exp(-Tau);
+
+	const float3 Dir = CamRel / max(Distance, 1e-3f);
+	const float3 Sky = MobHazeSkyLight(Haze, Dir);
+	const float Daylight = smoothstep(-0.12f, 0.12f, Haze.Atmos.KeyDir.z);
+	const float3 Sun = Haze.Atmos.KeyColor
+		* (Daylight * Haze.SunScatter * MobHazePhase(dot(Dir, Haze.Atmos.KeyDir), Haze.Anisotropy));
+
+	// What was stopped, shared between the media by how much each stopped. Clean air sends the sky's
+	// light, which is the light it makes; haze sends the sky's and the sun's, less what it absorbs.
+	const float3 Share = (1.0f - Transmittance) / max(Tau, 1e-6f);
+	Inscatter = Share * (TauRayleigh * Sky + TauMie * Haze.MieAlbedo * (Sky + Sun));
+}
+
+/** A colour seen CamRel away, behind its air. */
+float3 MobHazeApply(FMobHaze Haze, float3 Color, float3 CamRel)
+{
+	float3 Transmittance;
+	float3 Inscatter;
+	MobHazeAlong(Haze, CamRel, Transmittance, Inscatter);
+	return Color * Transmittance + Inscatter;
+}
